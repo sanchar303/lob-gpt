@@ -1,6 +1,6 @@
 {
   "name": "lob-file-share",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "description": "Direct file sharing for web and Android, with optional expiring download links.",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "pages:build": "node scripts/build-pages.mjs",
     "dev:worker": "wrangler dev",
     "deploy:worker": "wrangler deploy",
-    "check": "node --check public/app.js && node --check public/config.js && node --check public/sw.js && node --check scripts/app-entry.js && node --check scripts/build-android.mjs && node --check worker/index.js && node --check worker/room.js && node --check worker/guard.js && node --check scripts/build-pages.mjs && node --check scripts/patch-android.mjs && node --check scripts/setup-android.mjs && node scripts/verify-project.mjs",
+    "check": "node --check public/app.js && node --check public/config.js && node --check public/sw.js && node --check scripts/app-entry.js && node --check scripts/build-android.mjs && node --check worker/index.js && node --check worker/room.js && node --check worker/guard.js && node --check worker/share-store.js && node --check scripts/build-pages.mjs && node --check scripts/patch-android.mjs && node --check scripts/setup-android.mjs && node scripts/verify-project.mjs",
     "android:setup": "node scripts/setup-android.mjs",
     "android:sync": "npm run pages:build && cap sync android",
     "android:open": "cap open android",

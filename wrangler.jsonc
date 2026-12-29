@@ -7,10 +7,11 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": [
-        "Room",
-        "UploadGuard"
-      ]
+      "new_sqlite_classes": ["Room", "UploadGuard"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ShareStore"]
     }
   ],
   "durable_objects": {
@@ -22,6 +23,10 @@
       {
         "name": "UPLOAD_GUARDS",
         "class_name": "UploadGuard"
+      },
+      {
+        "name": "SHARE_META",
+        "class_name": "ShareStore"
       }
     ]
   },
