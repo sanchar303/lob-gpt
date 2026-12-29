@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lob-api",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": [],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Room", "UploadGuard"]
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOMS",
+        "class_name": "Room"
+      },
+      {
+        "name": "UPLOAD_GUARDS",
+        "class_name": "UploadGuard"
+      }
+    ]
+  },
+  "r2_buckets": [
+    {
+      "binding": "SHARES",
+      "bucket_name": "lob-share-files"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "exports": {
+    "Room": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    },
+    "UploadGuard": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}

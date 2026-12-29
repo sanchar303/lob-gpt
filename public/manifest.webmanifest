@@ -1,0 +1,13 @@
+{
+  "name": "Lob",
+  "short_name": "Lob",
+  "description": "Send files directly between your devices.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#080b16",
+  "theme_color": "#080b16",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

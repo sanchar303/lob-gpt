@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#080b16">
+  <meta name="description" content="Lob moves files directly between your devices. Fast, private, and simple.">
+  <title>Lob</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="page-noise" aria-hidden="true"></div>
+  <div class="ambient ambient-one" aria-hidden="true"></div>
+  <div class="ambient ambient-two" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Lob home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 48 48"><path d="M11 17.5h18.2a7.3 7.3 0 0 1 0 14.6H23"/><path d="m18 25 5.1 7.1L18 39"/><path d="M37 30.5H18.8a7.3 7.3 0 0 1 0-14.6H24"/><path d="m30 23-5.1-7.1L30 9"/></svg>
+        </span>
+        <span class="brand-name">Lob</span>
+      </a>
+
+      <div class="topbar-right">
+        <div class="identity-chip" title="Your device name">
+          <span class="identity-avatar" id="yourDeviceAvatar">L</span>
+          <span class="identity-name" id="yourDeviceName">Lime Fox</span>
+          <button class="identity-edit" id="editNameButton" type="button" aria-label="Change your device name" title="Change name">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 5 5M4 20l4.2-.8L19 8.4a2.1 2.1 0 0 0-3-3L5.2 16.2 4 20Z"/></svg>
+          </button>
+        </div>
+        <div class="server-chip" id="serverStatus" aria-live="polite">
+          <span class="server-pulse"></span>
+          <span id="serverStatusText">Checking server</span>
+          <span class="server-latency" id="serverLatency">—</span>
+        </div>
+        <button class="icon-button" id="settingsButton" type="button" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z"/><path d="m19.4 13.5 1.2.9-1.2 2.1-1.4-.5a7.9 7.9 0 0 1-1.5.9l-.2 1.5h-2.5l-.3-1.5a7.9 7.9 0 0 1-1.7 0l-.8 1.3-2.2-1.2.5-1.4a7.9 7.9 0 0 1-.9-1.5l-1.5-.2v-2.5l1.5-.3a7.9 7.9 0 0 1 0-1.7l-1.3-.8 1.2-2.2 1.4.5a7.9 7.9 0 0 1 1.5-.9l.2-1.5h2.5l.3 1.5a7.9 7.9 0 0 1 1.7 0l.8-1.3 2.2 1.2-.5 1.4a7.9 7.9 0 0 1 .9 1.5l1.5.2v2.5l-1.5.3a7.9 7.9 0 0 1-.1 1.7Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-copy-block">
+          <div class="eyebrow"><span class="eyebrow-mark"></span> FILES, WITHOUT THE DETOUR</div>
+          <h1>Send files.<br><span>They just go.</span></h1>
+          <p>Move anything between your devices at full connection speed. No account. No upload. No waiting for a cloud.</p>
+          <div class="hero-proof">
+            <span><i class="proof-check">✓</i> End-to-end encrypted</span>
+            <span><i class="proof-check">✓</i> Browser to browser</span>
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="art-halo"></div>
+          <div class="art-orbit orbit-a"></div>
+          <div class="art-orbit orbit-b"></div>
+          <div class="art-transfer transfer-back"><span class="transfer-dot"></span><span class="transfer-line"></span><span class="transfer-arrow">›</span></div>
+          <div class="art-transfer transfer-front"><span class="transfer-dot"></span><span class="transfer-line"></span><span class="transfer-arrow">›</span></div>
+          <div class="device-card device-laptop">
+            <div class="device-top"><span></span><span></span><span></span></div>
+            <div class="device-screen"><div class="device-logo"><svg viewBox="0 0 48 48"><path d="M11 17.5h18.2a7.3 7.3 0 0 1 0 14.6H23M18 25l5.1 7.1L18 39M37 30.5H18.8a7.3 7.3 0 0 1 0-14.6H24M30 23l-5.1-7.1L30 9"/></svg></div><i></i><i></i><i></i></div>
+            <div class="device-base"></div>
+          </div>
+          <div class="device-card device-phone"><div class="phone-speaker"></div><div class="phone-screen"><div class="phone-app-mark">L</div><i></i><i></i><div class="phone-glow"></div></div></div>
+          <div class="art-caption"><span class="art-caption-dot"></span> DIRECT CONNECTION</div>
+        </div>
+      </section>
+
+      <section class="live-strip" aria-label="Live connection information">
+        <div class="live-cell">
+          <span class="live-icon server-icon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><path d="M8 7h.01M8 17h.01M12 7h4M12 17h4"/></svg></span>
+          <span class="live-meta"><small>Signal service</small><strong id="serverValue">Checking…</strong></span>
+        </div>
+        <div class="live-divider"></div>
+        <div class="live-cell">
+          <span class="live-icon network-icon"><svg viewBox="0 0 24 24"><path d="M3 9a14 14 0 0 1 18 0M6.5 12.5a9 9 0 0 1 11 0M10 16a3.5 3.5 0 0 1 4 0M12 20h.01"/></svg></span>
+          <span class="live-meta"><small>Your network</small><strong id="networkValue">Online · checking</strong></span>
+        </div>
+        <div class="live-divider"></div>
+        <div class="live-cell">
+          <span class="live-icon shield-icon"><svg viewBox="0 0 24 24"><path d="M12 3 19 6v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+          <span class="live-meta"><small>Transfer mode</small><strong id="transferMode">Direct & encrypted</strong></span>
+        </div>
+        <div class="live-updated" id="liveUpdated">Live status</div>
+      </section>
+
+      <section class="connection-card glass-card" id="connectionCard">
+        <div class="section-heading">
+          <div class="heading-lockup">
+            <div class="section-kicker"><span class="kicker-dot"></span> START SHARING</div>
+            <h2>Connect your devices</h2>
+            <p>One quick link, then send files directly.</p>
+          </div>
+          <div class="status-pill" id="connectionStatus"><span class="status-dot"></span><span id="connectionStatusText">Ready to connect</span></div>
+        </div>
+
+        <div class="connect-grid">
+          <div class="connect-option create-option">
+            <div class="option-topline"><span class="option-icon purple-icon"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span><span class="option-number">01 / CREATE</span></div>
+            <h3>Show a connection code</h3>
+            <p>Generate a short-lived code and let your other device join.</p>
+            <button class="primary-button" id="createRoomButton" type="button"><span>Create connection</span><b>↗</b></button>
+          </div>
+          <div class="option-divider"><span>OR</span></div>
+          <div class="connect-option join-option">
+            <div class="option-topline"><span class="option-icon blue-icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M13 5l7 7-7 7"/></svg></span><span class="option-number">02 / JOIN</span></div>
+            <h3>Enter a connection code</h3>
+            <p>Type the six digits displayed on the device you want to reach.</p>
+            <form id="joinForm" class="code-form">
+              <input id="joinCodeInput" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000 000" aria-label="Six digit connection code" required>
+              <button class="secondary-button" type="submit">Connect <span>→</span></button>
+            </form>
+          </div>
+        </div>
+
+        <div class="room-panel hidden" id="roomPanel">
+          <div class="room-code-side">
+            <div class="room-caption">YOUR PRIVATE CONNECTION CODE <span class="expiry-label" id="roomExpiry">Expires in 10:00</span></div>
+            <div class="room-code" id="roomCode">------</div>
+            <p class="room-instruction" id="roomInstruction">Enter this code on the device you want to connect.</p>
+            <div class="room-actions"><button class="tiny-button" id="copyCodeButton" type="button">Copy code</button><button class="tiny-button quiet-button" id="cancelRoomButton" type="button">Cancel</button></div>
+          </div>
+          <div class="qr-wrap"><div id="roomQr" class="qr-box"><span class="qr-placeholder">QR</span></div><span>Scan with your other device</span></div>
+        </div>
+
+        <div class="incoming-request hidden" id="incomingRequest">
+          <div class="request-avatar" id="requestAvatar">D</div>
+          <div class="request-copy"><strong id="requestName">A device wants to connect</strong><span>Check the device name before approving.</span></div>
+          <div class="request-actions"><button class="deny-button" id="denyRequestButton" type="button">Not mine</button><button class="accept-button" id="acceptRequestButton" type="button">Approve device</button></div>
+        </div>
+
+        <div class="activity-line" aria-live="polite"><span class="activity-spark"></span><span id="activityText">Ready when you are. Create a code or join another device.</span><time id="activityTime">Just now</time></div>
+      </section>
+
+      <section class="transfer-card glass-card hidden" id="transferCard">
+        <div class="section-heading transfer-heading">
+          <div class="heading-lockup"><div class="section-kicker"><span class="kicker-dot green-dot"></span> SECURE PEER LINK</div><h2 id="peerTitle">Ready to send</h2></div>
+          <button class="text-button" id="disconnectButton" type="button">Disconnect <span>×</span></button>
+        </div>
+        <div class="peer-strip"><span class="peer-avatar" id="peerAvatar">D</span><div><strong id="peerDeviceName">Other device</strong><span>Encrypted direct connection · WebRTC</span></div><span class="live-indicator">CONNECTED</span></div>
+        <div class="dropzone" id="dropzone" role="button" tabindex="0" aria-label="Choose files to send or drop files here">
+          <input type="file" id="fileInput" multiple hidden>
+          <div class="upload-symbol"><svg viewBox="0 0 32 32"><path d="M16 21V5m0 0-6 6m6-6 6 6M6 20v6h20v-6"/></svg></div>
+          <strong>Drop files here</strong>
+          <span>or <button class="inline-link" id="browseButton" type="button">browse your device</button></span>
+          <small>Files travel directly to the connected device. Nothing is stored by Lob.</small>
+        </div>
+        <div class="selected-files hidden" id="selectedFiles"></div>
+        <div class="transfer-progress hidden" id="transferProgress">
+          <div class="progress-head"><strong id="progressTitle">Sending files</strong><span id="progressPercent">0%</span></div>
+          <div class="progress-track"><span id="progressBar"></span></div>
+          <div class="progress-foot"><span id="progressDetail">Preparing transfer…</span><span id="progressRate"></span><span id="progressSize"></span></div>
+        </div>
+        <div class="transfer-footer"><span><svg viewBox="0 0 24 24"><path d="M12 3 19 6v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg> End-to-end encrypted transfer</span><button class="send-button" id="sendFilesButton" type="button" disabled>Send files <span>→</span></button></div>
+      </section>
+
+      <section class="link-card glass-card" id="linkCard">
+        <div class="link-card-main">
+          <div class="link-overline"><span class="link-overline-icon">↗</span> WHEN THEY'RE NOT ONLINE</div>
+          <h2>Make a download link.</h2>
+          <p>Need to send something later? Upload it only when you choose. Your link works for 3 days, then expires.</p>
+          <div class="link-action-row"><label class="link-file-button" for="linkFileInput"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 14v5h14v-5"/></svg><span id="linkFileLabel">Choose a file</span></label><input id="linkFileInput" type="file" hidden><button class="link-upload-button" id="createLinkButton" type="button" disabled>Create download link <span>↗</span></button></div>
+          <div class="link-progress hidden" id="linkProgress"><div class="progress-head"><strong id="linkProgressTitle">Uploading</strong><span id="linkProgressPercent">0%</span></div><div class="progress-track"><span id="linkProgressBar"></span></div><div class="progress-foot"><span id="linkProgressRate"></span><span id="linkProgressSize"></span></div></div>
+          <div class="link-result hidden" id="linkResult"><span class="result-check">✓</span><div class="result-copy"><strong>Link ready</strong><code id="shareUrlText"></code></div><button class="tiny-button" id="copyShareLinkButton" type="button">Copy link</button></div>
+          <div class="link-note"><span>ⓘ</span> Link uploads are stored temporarily. Direct transfers never leave your devices.</div>
+        </div>
+        <div class="link-visual" aria-hidden="true">
+          <div class="link-glow"></div><div class="link-ring ring-one"></div><div class="link-ring ring-two"></div>
+          <div class="floating-file"><div class="file-top"><span></span></div><div class="file-lines"><i></i><i></i><i></i></div><div class="file-type">FILE</div><div class="file-send">↗</div></div>
+          <span class="visual-orb orb-one"></span><span class="visual-orb orb-two"></span>
+        </div>
+      </section>
+
+      <section class="how-section">
+        <div class="how-heading"><div><div class="section-kicker">MADE TO FEEL EFFORTLESS</div><h2>Three steps. That's it.</h2></div><span class="how-caption">No account. No setup maze.</span></div>
+        <div class="how-grid">
+          <article class="how-card"><span class="how-index">01</span><span class="how-icon"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M9 7h6M9 11h6M9 15h3"/></svg></span><h3>Open Lob twice</h3><p>Use any modern browser on both devices. Keep both screens open while connecting.</p></article>
+          <article class="how-card"><span class="how-index">02</span><span class="how-icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M13 5l7 7-7 7"/><circle cx="5" cy="12" r="2"/></svg></span><h3>Link your devices</h3><p>Scan the QR code or enter the six-digit code. Approve the device you recognise.</p></article>
+          <article class="how-card"><span class="how-index">03</span><span class="how-icon"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 15v4h16v-4"/></svg></span><h3>Send anything</h3><p>Drop files or browse. Watch live progress while they move directly between devices.</p></article>
+        </div>
+      </section>
+
+      <section class="android-card" id="androidCard">
+        <div class="android-brand-icon"><svg viewBox="0 0 48 48"><path d="M11 17.5h18.2a7.3 7.3 0 0 1 0 14.6H23M18 25l5.1 7.1L18 39M37 30.5H18.8a7.3 7.3 0 0 1 0-14.6H24M30 23l-5.1-7.1L30 9"/></svg></div>
+        <div class="android-copy"><span class="section-kicker">TAKE LOB WITH YOU</span><h2>Lob for Android</h2><p>Install the app for a smoother phone experience, with files saved straight to your Downloads folder.</p><span class="android-build-status" id="androidBuildStatus">Latest Android build link is configured by the project owner.</span></div>
+        <a class="android-download-button is-disabled" id="androidDownloadButton" href="#androidCard" aria-disabled="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg><span id="androidDownloadLabel">Android APK</span></a>
+      </section>
+
+      <section class="privacy-row">
+        <div class="privacy-item"><span class="privacy-icon"><svg viewBox="0 0 24 24"><path d="M4 12h16M13 5l7 7-7 7"/></svg></span><div><strong>Direct by default</strong><span>File data travels peer-to-peer over an encrypted WebRTC channel.</span></div></div>
+        <div class="privacy-item"><span class="privacy-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><div><strong>Temporary links</strong><span>Only link shares are stored, and expire after 3 days.</span></div></div>
+        <div class="privacy-item"><span class="privacy-icon"><svg viewBox="0 0 24 24"><path d="M12 3 19 6v5c0 5-3 8-7 10-4-2-7-5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><div><strong>Your choice, your files</strong><span>No account is needed. You choose whether a file is uploaded for a link.</span></div></div>
+      </section>
+    </main>
+
+    <footer><a class="footer-brand" href="/">Lob</a><span>Move files. Keep control.</span><span class="footer-license">Open source · MIT</span></footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="modal-backdrop hidden" id="settingsModal" aria-hidden="true">
+    <div class="settings-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <button class="modal-close" id="closeSettingsButton" type="button" aria-label="Close settings">×</button>
+      <div class="modal-mark"><svg viewBox="0 0 48 48"><path d="M11 17.5h18.2a7.3 7.3 0 0 1 0 14.6H23M18 25l5.1 7.1L18 39M37 30.5H18.8a7.3 7.3 0 0 1 0-14.6H24M30 23l-5.1-7.1L30 9"/></svg></div>
+      <div class="section-kicker">MAKE LOB YOURS</div><h2 id="settingsTitle">Your settings</h2>
+      <label class="settings-label" for="deviceNameInput">Your device name</label>
+      <input class="settings-input" id="deviceNameInput" type="text" maxlength="28" placeholder="e.g. Sanchar's laptop" autocomplete="nickname">
+      <p class="settings-help">This is the name other devices see when they request to connect. Choose any name you like.</p>
+      <div class="settings-divider"></div>
+      <label class="settings-label" for="apiBaseInput">Connection server</label>
+      <input class="settings-input" id="apiBaseInput" type="url" placeholder="https://your-worker.workers.dev" autocomplete="url">
+      <p class="settings-help">Leave the configured URL as-is unless you have changed your Worker address.</p>
+      <button class="primary-button full-button" id="saveSettingsButton" type="button">Save settings <span>→</span></button>
+    </div>
+  </div>
+
+  <script src="/config.js"></script>
+  <script src="/vendor/qrcode.min.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

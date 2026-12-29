@@ -1,0 +1,125 @@
+# Lob deployment
+
+This repository contains the website, Worker backend, and Android app. You upload it once to GitHub, then connect that same repository to Cloudflare Pages and Cloudflare Workers Builds.
+
+## 1. GitHub repository
+
+1. Create a new public repository named `lob-gpt` under `sanchar303`: `https://github.com/sanchar303/lob-gpt`.
+2. Extract the project ZIP.
+3. Upload the **contents** of the `lob-project` folder to the repository root. Do not upload the outer folder itself.
+4. Make sure `.github`, `android-icons`, `public`, `worker`, `scripts`, `package.json`, `capacitor.config.ts` and `wrangler.jsonc` are at the top level.
+5. Commit to the `main` branch.
+
+## 2. Create the R2 bucket
+
+In Cloudflare Dashboard:
+
+1. Open **R2 Object Storage**.
+2. Create a private bucket named exactly `lob-share-files`.
+3. Keep it private. The Worker serves authorised, unexpired share links.
+
+## 3. Deploy the Worker
+
+In Cloudflare Dashboard:
+
+1. Open **Workers & Pages** → **Create** → **Worker** / **Connect to Git** (Workers Builds).
+2. Connect GitHub and select the same repository.
+3. Use these settings:
+
+| Setting | Value |
+|---|---|
+| Worker name | `lob-api` |
+| Production branch | `main` |
+| Root directory | `/` |
+| Build command | `npm install` |
+| Deploy command | `npm run deploy:worker` |
+
+4. Save and deploy. `wrangler.jsonc` creates the Durable Object bindings and references the `lob-share-files` R2 bucket.
+5. Your Worker URL will look like:
+
+`https://lob-api.YOUR-SUBDOMAIN.workers.dev`
+
+6. Test it by opening `/api/health` at that Worker URL. It should return JSON containing `"ok":true`.
+
+If Cloudflare asks you to choose a framework preset, choose **None**. The Worker deploy command is controlled by `npm run deploy:worker`, not a Vite preset.
+
+## 4. Deploy the website with Pages
+
+In Cloudflare Dashboard:
+
+1. Open **Workers & Pages** → **Create** → **Pages** → **Connect to Git**.
+2. Select the same GitHub repository.
+3. Configure:
+
+| Setting | Value |
+|---|---|
+| Project name | `lob` |
+| Production branch | `main` |
+| Framework preset | `None` |
+| Build command | `npm run pages:build` |
+| Build output directory | `dist` |
+| Root directory | `/` |
+
+4. Save and deploy.
+
+Your site will be:
+
+`https://lob-gpt.pages.dev`
+
+## 5. Set the three public URLs
+
+Open `public/config.js` in GitHub and replace the example values:
+
+```js
+window.LOB_CONFIG = {
+  API_BASE: 'https://lob-api.YOUR-SUBDOMAIN.workers.dev',
+  WEB_BASE: 'https://lob-gpt.pages.dev',
+  APK_URL: 'https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk',
+  ICE_SERVERS: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ]
+};
+```
+
+Use the exact Worker hostname Cloudflare assigned. The APK URL is already configured for `sanchar303/lob-gpt`. The Pages project name is separate from the GitHub repository name: choose `lob-gpt` as the Pages project name if you want `https://lob-gpt.pages.dev`. Commit the actual Worker URL in `public/config.js`; Cloudflare will redeploy the website and Worker from the same repository.
+
+## 6. Automatic Android APK
+
+The workflow is at `.github/workflows/android-apk.yml`.
+
+1. Open your GitHub repository → **Actions**.
+2. Choose **Build Lob Android APK**.
+3. It runs automatically on relevant commits to `main`; you can also select **Run workflow**.
+4. After a successful build, the workflow uploads a short-term artifact and publishes a GitHub Release containing `Lob.apk`.
+5. The website's APK button uses this stable direct URL:
+
+`https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk`
+
+The configured APK download URL is `https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk`. For anonymous downloads, the GitHub repository must be **public**. GitHub Actions artifacts are not suitable for a public website download button because downloading artifacts normally requires repository access and the artifact expires. A Release asset is the convenient public option.
+
+The workflow uses GitHub's built-in `GITHUB_TOKEN` with `contents: write`; no extra GitHub secret is required. The APK is debug-signed for sideload testing. It is not a Play Store release.
+
+## 7. R2 file cleanup
+
+Share links become unavailable after three days. To physically remove the file objects as well, configure an R2 lifecycle rule for prefix `shares/` and expire objects after 3 days. Configure a second rule for prefix `uploads/` at 1 day to clean up abandoned upload sessions.
+
+## 8. Test the project
+
+1. Open `https://lob-gpt.pages.dev` on two devices.
+2. On the first device, choose **Create connection**.
+3. Scan the QR code or type the six-digit code on the second device.
+4. Confirm the incoming request on the first device.
+5. Select a small test file and send it.
+6. Confirm the receiving device downloads it. On Android app builds it is saved into `Downloads/Lob`.
+7. Test optional download links separately after R2 is bound.
+8. Test the APK download from the website after the first GitHub Actions run succeeds.
+
+## Troubleshooting
+
+- **Server offline in the site header:** check `API_BASE`, confirm the Worker deployment completed, then open `https://YOUR-WORKER/api/health`.
+- **Share links fail:** confirm the `SHARES` R2 binding points to `lob-share-files`.
+- **Durable Object deploy error:** confirm both Durable Object bindings and migrations in `wrangler.jsonc` are included.
+- **APK button disabled:** check that `APK_URL` is a valid HTTPS GitHub Release asset URL and that the first Android build has completed.
+- **Cannot download APK anonymously:** make the repository public or host the APK at another public HTTPS URL and put that URL in `APK_URL`.
+- **Direct connection fails on a strict network:** some NATs, VPNs, school networks and mobile carriers restrict peer-to-peer traffic. This version has STUN but no TURN relay; use a different network or a temporary download link.

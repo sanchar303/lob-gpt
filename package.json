@@ -1,0 +1,30 @@
+{
+  "name": "lob-file-share",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Direct file sharing for web and Android, with optional expiring download links.",
+  "license": "MIT",
+  "scripts": {
+    "pages:build": "node scripts/build-pages.mjs",
+    "dev:worker": "wrangler dev",
+    "deploy:worker": "wrangler deploy",
+    "check": "node --check public/app.js && node --check public/config.js && node --check scripts/app-entry.js && node --check scripts/build-android.mjs && node --check worker/index.js && node --check worker/room.js && node --check worker/guard.js && node --check scripts/build-pages.mjs && node --check scripts/patch-android.mjs && node --check scripts/setup-android.mjs",
+    "android:setup": "node scripts/setup-android.mjs",
+    "android:sync": "npm run pages:build && cap sync android",
+    "android:open": "cap open android",
+    "android:build": "npm run android:sync && node scripts/build-android.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "qrcode": "^1.5.4",
+    "esbuild": "^0.28.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.1",
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
