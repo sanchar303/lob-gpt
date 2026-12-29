@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 
-const ROOM_CODE_TTL_MS = 10 * 60 * 1000;
+const ROOM_CODE_TTL_MS = 5 * 60 * 1000;
 const ACTIVE_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 
 function json(data, status = 200) {
@@ -8,6 +8,10 @@ function json(data, status = 200) {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
   });
+}
+
+function cleanName(value) {
+  return String(value || 'Device').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 28) || 'Device';
 }
 
 export class Room extends DurableObject {
@@ -21,6 +25,7 @@ export class Room extends DurableObject {
     const url = new URL(request.url);
     if (request.method === 'POST' && url.pathname === '/create') return this.createRoom(request);
     if (request.method === 'POST' && url.pathname === '/join') return this.joinRoom(request);
+    if (request.method === 'POST' && url.pathname === '/extend') return this.extendRoom(request);
     if (url.pathname === '/ws' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') return this.openSocket(request);
     return new Response('Not found', { status: 404 });
   }
@@ -28,16 +33,18 @@ export class Room extends DurableObject {
   async createRoom(request) {
     const body = await request.json().catch(() => ({}));
     const existing = await this.ctx.storage.get('room');
-    if (existing && existing.expiresAt > Date.now()) return json({ error: 'Code already in use' }, 409);
-    if (!/^[0-9]{6}$/.test(body.code || '') || typeof body.hostToken !== 'string' || body.hostToken.length < 32) {
+    if (existing && existing.expiresAt > Date.now()) return json({ error: 'PIN already in use' }, 409);
+    if (!/^\d{4}$/.test(body.code || '') || typeof body.hostToken !== 'string' || body.hostToken.length < 32) {
       return json({ error: 'Invalid room setup' }, 400);
     }
+    const mode = body.mode === 'nearby' ? 'nearby' : 'pin';
     const room = {
       code: body.code,
       hostToken: body.hostToken,
       guestToken: null,
       approved: false,
-      hostName: String(body.deviceName || 'Device').slice(0, 40),
+      mode,
+      hostName: cleanName(body.deviceName),
       guestName: null,
       createdAt: Date.now(),
       expiresAt: Date.now() + ROOM_CODE_TTL_MS
@@ -50,14 +57,26 @@ export class Room extends DurableObject {
   async joinRoom(request) {
     const body = await request.json().catch(() => ({}));
     const room = await this.ctx.storage.get('room');
-    if (!room || room.expiresAt <= Date.now()) return json({ error: 'This code has expired or does not exist.' }, 404);
-    if (room.guestToken) return json({ error: 'Someone is already using this code. Ask for a new code.' }, 409);
+    if (!room || room.expiresAt <= Date.now()) return json({ error: 'This PIN has expired or does not exist.' }, 404);
+    if (room.guestToken) return json({ error: 'This device is already pairing. Ask it to try again shortly.' }, 409);
     if (typeof body.guestToken !== 'string' || body.guestToken.length < 32) return json({ error: 'Invalid join request.' }, 400);
     room.guestToken = body.guestToken;
-    room.guestName = String(body.deviceName || 'Device').slice(0, 40);
+    room.guestName = cleanName(body.deviceName);
+    room.guestSource = body.source === 'nearby' ? 'nearby' : 'pin';
     room.approved = false;
     await this.ctx.storage.put('room', room);
     return json({ ok: true });
+  }
+
+  async extendRoom(request) {
+    const body = await request.json().catch(() => ({}));
+    const room = await this.ctx.storage.get('room');
+    if (!room || room.hostToken !== body.token) return json({ error: 'Nearby session expired.' }, 404);
+    if (room.expiresAt <= Date.now()) return json({ error: 'Nearby session expired.' }, 410);
+    room.expiresAt = Date.now() + (room.approved ? ACTIVE_SESSION_TTL_MS : ROOM_CODE_TTL_MS);
+    await this.ctx.storage.put('room', room);
+    await this.ctx.storage.setAlarm(room.expiresAt);
+    return json({ ok: true, expiresAt: room.expiresAt });
   }
 
   async openSocket(request) {
@@ -77,12 +96,15 @@ export class Room extends DurableObject {
     const server = pair[1];
     this.ctx.acceptWebSocket(server, [role]);
     server.serializeAttachment({ role });
-    server.send(JSON.stringify({ type: 'ready', role }));
+    server.send(JSON.stringify({ type: 'ready', role, mode: room.mode }));
 
-    if (role === 'guest' && this.ctx.getWebSockets('host').length > 0) {
-      this.notifyHost(room.guestName || 'A device');
-    }
-    if (role === 'host' && room.guestToken && this.ctx.getWebSockets('guest').length > 0) {
+    if (room.approved) {
+      server.send(JSON.stringify({
+        type: 'approved',
+        peerName: role === 'host' ? room.guestName : room.hostName,
+        mode: room.mode
+      }));
+    } else if (role === 'guest' && this.ctx.getWebSockets('host').length > 0) {
       this.notifyHost(room.guestName || 'A device');
     }
 
@@ -120,32 +142,13 @@ export class Room extends DurableObject {
     }
 
     if (message.type === 'join-request' && role === 'guest') {
-      room.guestName = String(message.deviceName || room.guestName || 'Device').slice(0, 40);
-      await this.ctx.storage.put('room', room);
-      this.notifyHost(room.guestName);
-      return;
-    }
-
-    if (message.type === 'approve' && role === 'host') {
+      room.guestName = cleanName(message.deviceName || room.guestName);
       room.approved = true;
       room.expiresAt = Date.now() + ACTIVE_SESSION_TTL_MS;
       await this.ctx.storage.put('room', room);
       await this.ctx.storage.setAlarm(room.expiresAt);
-      this.sendToRole('guest', { type: 'approved', hostName: room.hostName });
-      return;
-    }
-
-    if (message.type === 'reject' && role === 'host') {
-      for (const guestSocket of this.ctx.getWebSockets('guest')) {
-        try {
-          guestSocket.send(JSON.stringify({ type: 'rejected' }));
-          guestSocket.close(1008, 'Connection declined');
-        } catch { /* guest already disconnected */ }
-      }
-      room.guestToken = null;
-      room.guestName = null;
-      room.approved = false;
-      await this.ctx.storage.put('room', room);
+      this.sendToRole('host', { type: 'approved', peerName: room.guestName, mode: room.mode });
+      this.sendToRole('guest', { type: 'approved', peerName: room.hostName, mode: room.mode });
       return;
     }
 
@@ -170,8 +173,11 @@ export class Room extends DurableObject {
       if (room) {
         room.guestToken = null;
         room.guestName = null;
+        room.guestSource = null;
         room.approved = false;
+        room.expiresAt = Date.now() + ROOM_CODE_TTL_MS;
         await this.ctx.storage.put('room', room);
+        await this.ctx.storage.setAlarm(room.expiresAt);
       }
     }
   }
@@ -182,7 +188,7 @@ export class Room extends DurableObject {
 
   async alarm() {
     for (const socket of this.ctx.getWebSockets()) {
-      try { socket.close(1000, 'Pairing code expired'); } catch { /* ignored */ }
+      try { socket.close(1000, 'Pairing session expired'); } catch { /* ignored */ }
     }
     await this.ctx.storage.deleteAll();
   }

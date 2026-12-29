@@ -33,7 +33,7 @@ function randomToken(bytes = 32) {
 function randomCode() {
   const value = new Uint32Array(1);
   crypto.getRandomValues(value);
-  return String(100000 + (value[0] % 900000));
+  return String(value[0] % 10000).padStart(4, '0');
 }
 
 async function sha256(value) {
@@ -50,42 +50,185 @@ function roomStub(env, code) {
   return env.ROOMS.get(id);
 }
 
-async function createRoom(request, env) {
-  const body = await request.json().catch(() => ({}));
-  const hostName = String(body.deviceName || 'Device').slice(0, 40);
-  for (let attempt = 0; attempt < 8; attempt += 1) {
+async function networkGuard(request, env) {
+  const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const ipKey = await sha256(clientIp);
+  const id = env.UPLOAD_GUARDS.idFromName(ipKey);
+  return env.UPLOAD_GUARDS.get(id);
+}
+
+async function createRoomRecord(env, deviceName, mode) {
+  for (let attempt = 0; attempt < 16; attempt += 1) {
     const code = randomCode();
     const token = randomToken();
     const result = await roomStub(env, code).fetch('https://room.internal/create', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code, hostToken: token, deviceName: hostName })
+      body: JSON.stringify({ code, hostToken: token, deviceName, mode })
     });
     if (result.status === 409) continue;
-    if (!result.ok) return json({ error: 'Could not create a connection code.' }, 500);
-    return json({ code, token, expiresIn: 600 });
+    if (!result.ok) return null;
+    return { code, token };
   }
-  return json({ error: 'Could not allocate a code. Please try again.' }, 503);
+  return null;
+}
+
+async function createRoom(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const created = await createRoomRecord(env, String(body.deviceName || 'Device').slice(0, 40), 'pin');
+  if (!created) return json({ error: 'Could not allocate a PIN. Please try again.' }, 503);
+  return json({ ...created, expiresIn: 300, mode: 'pin' });
+}
+
+function validDeviceId(value) {
+  return typeof value === 'string' && /^[a-f0-9-]{16,64}$/i.test(value);
+}
+
+async function nearbyHost(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (!validDeviceId(body.deviceId)) return json({ error: 'Invalid device identity.' }, 400);
+  const created = await createRoomRecord(env, String(body.deviceName || 'Device').slice(0, 40), 'nearby');
+  if (!created) return json({ error: 'Could not start nearby discovery. Please retry.' }, 503);
+  const guard = await networkGuard(request, env);
+  const registered = await guard.fetch('https://guard.internal/nearby/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...created, deviceId: body.deviceId, deviceName: body.deviceName })
+  });
+  if (!registered.ok) {
+    await roomStub(env, created.code).fetch('https://room.internal/extend', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: created.token })
+    });
+    return json({ error: 'Could not publish this device to nearby discovery.' }, 503);
+  }
+  return json({ ...created, deviceId: body.deviceId, expiresIn: 300, mode: 'nearby' });
+}
+
+async function nearbyPulse(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (!validDeviceId(body.deviceId) || !/^\d{4}$/.test(String(body.code || '')) || typeof body.token !== 'string') {
+    return json({ error: 'Nearby session is invalid.' }, 400);
+  }
+  const extended = await roomStub(env, String(body.code)).fetch('https://room.internal/extend', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: body.token })
+  });
+  if (!extended.ok) return json({ error: 'Nearby session expired. Restarting discovery is required.' }, 410);
+
+  const guard = await networkGuard(request, env);
+  const registered = await guard.fetch('https://guard.internal/nearby/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      deviceId: body.deviceId,
+      deviceName: body.deviceName,
+      code: body.code,
+      token: body.token
+    })
+  });
+  if (!registered.ok) return json({ error: 'Could not refresh nearby visibility.' }, 503);
+  const listed = await guard.fetch('https://guard.internal/nearby/list', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId: body.deviceId })
+  });
+  const result = await listed.json().catch(() => ({}));
+  return json({ ok: true, devices: result.devices || [], checkedAt: Date.now() });
+}
+
+async function nearbyLeave(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (!validDeviceId(body.deviceId)) return json({ ok: true });
+  const guard = await networkGuard(request, env);
+  return guard.fetch('https://guard.internal/nearby/leave', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId: body.deviceId })
+  });
+}
+
+async function nearbyConnect(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (!validDeviceId(body.targetId)) return json({ error: 'Select a valid nearby device.' }, 400);
+  const guard = await networkGuard(request, env);
+  const resolved = await guard.fetch('https://guard.internal/nearby/resolve', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ targetId: body.targetId })
+  });
+  const target = await resolved.json().catch(() => ({}));
+  if (!resolved.ok || !target.device) return json({ error: target.error || 'That device is no longer available.' }, resolved.status || 404);
+
+  const guestToken = randomToken();
+  const joined = await roomStub(env, target.device.code).fetch('https://room.internal/join', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ guestToken, deviceName: String(body.deviceName || 'Device').slice(0, 40), source: 'nearby' })
+  });
+  const result = await joined.json().catch(() => ({}));
+  if (!joined.ok) return json({ error: result.error || 'Could not connect to that device.' }, joined.status);
+  return json({ code: target.device.code, token: guestToken, peerName: target.device.deviceName, mode: 'nearby' });
+}
+
+async function getIceConfiguration(request, env) {
+  const fallback = [
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:443'] },
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
+  ];
+
+  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) {
+    return json({ ok: true, turnAvailable: false, ttl: 86400, iceServers: fallback });
+  }
+
+  const guard = await networkGuard(request, env);
+  const rate = await guard.fetch('https://guard.internal/turn-credentials', { method: 'POST' });
+  if (!rate.ok) {
+    const denied = await rate.json().catch(() => ({}));
+    return json({ error: denied.error || 'Relay credentials are being requested too often. Retry shortly.' }, rate.status);
+  }
+
+  const response = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ ttl: 86400 })
+  });
+  if (!response.ok) {
+    console.error('Cloudflare TURN credential generation failed:', response.status);
+    return json({ ok: true, turnAvailable: false, ttl: 86400, iceServers: fallback });
+  }
+
+  const result = await response.json().catch(() => ({}));
+  if (!Array.isArray(result.iceServers) || result.iceServers.length === 0) {
+    console.error('Cloudflare TURN returned an invalid ICE server list.');
+    return json({ ok: true, turnAvailable: false, ttl: 86400, iceServers: fallback });
+  }
+  return json({ ok: true, turnAvailable: true, ttl: 86400, iceServers: result.iceServers });
 }
 
 async function joinRoom(request, env) {
   const body = await request.json().catch(() => ({}));
   const code = String(body.code || '').replace(/\D/g, '');
-  if (!/^[0-9]{6}$/.test(code)) return json({ error: 'Enter a valid six-digit code.' }, 400);
+  if (!/^[0-9]{4}$/.test(code)) return json({ error: 'Enter a valid four-digit PIN.' }, 400);
+
+  if (body.source !== 'nearby') {
+    const guard = await networkGuard(request, env);
+    const rate = await guard.fetch('https://guard.internal/join-attempt', { method: 'POST' });
+    if (!rate.ok) {
+      const denied = await rate.json().catch(() => ({}));
+      return json({ error: denied.error || 'Too many PIN attempts. Try again shortly.' }, rate.status);
+    }
+  }
+
   const token = randomToken();
   const response = await roomStub(env, code).fetch('https://room.internal/join', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ guestToken: token, deviceName: body.deviceName })
+    body: JSON.stringify({ guestToken: token, deviceName: body.deviceName, source: body.source })
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) return json({ error: result.error || 'Could not join this code.' }, response.status);
-  return json({ token, expiresIn: 600 });
+  if (!response.ok) return json({ error: result.error || 'Could not join this PIN.' }, response.status);
+  return json({ token, expiresIn: 300, mode: 'pin' });
 }
 
 async function roomSocket(request, env, url) {
   const code = url.searchParams.get('code') || '';
-  if (!/^[0-9]{6}$/.test(code) || !url.searchParams.get('token')) return new Response('Invalid connection', { status: 400 });
+  if (!/^[0-9]{4}$/.test(code) || !url.searchParams.get('token')) return new Response('Invalid connection', { status: 400 });
   return roomStub(env, code).fetch(new Request(`https://room.internal/ws?token=${encodeURIComponent(url.searchParams.get('token'))}`, request));
 }
 
@@ -248,8 +391,13 @@ async function downloadShare(id, env) {
 
 async function routeApi(request, env, url) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders() });
-  if (url.pathname === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'lob-api', timestamp: Date.now() });
+  if (url.pathname === '/api/health' && request.method === 'GET') return json({ ok: true, service: 'lob-api', timestamp: Date.now(), turnConfigured: Boolean(env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) });
+  if (url.pathname === '/api/ice' && request.method === 'GET') return getIceConfiguration(request, env);
   if (url.pathname === '/api/room/create' && request.method === 'POST') return createRoom(request, env);
+  if (url.pathname === '/api/nearby/host' && request.method === 'POST') return nearbyHost(request, env);
+  if (url.pathname === '/api/nearby/pulse' && request.method === 'POST') return nearbyPulse(request, env);
+  if (url.pathname === '/api/nearby/leave' && request.method === 'POST') return nearbyLeave(request, env);
+  if (url.pathname === '/api/nearby/connect' && request.method === 'POST') return nearbyConnect(request, env);
   if (url.pathname === '/api/room/join' && request.method === 'POST') return joinRoom(request, env);
   if (url.pathname === '/api/room/ws' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') return roomSocket(request, env, url);
   if (url.pathname === '/api/share/init' && request.method === 'POST') return shareInit(request, env);

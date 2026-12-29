@@ -1,52 +1,33 @@
 # Lob
 
-Lob is one GitHub project for a fast, direct file-sharing website and its Android app.
+Lob moves files directly between devices when a peer-to-peer route is available. The receiver approves each file before any file bytes are sent. When the other device is not available, a sender can choose to upload a temporary download link to R2.
 
-- **Website:** Cloudflare Pages (`lob-gpt.pages.dev`)
-- **Backend:** Cloudflare Worker + Durable Objects (`lob-api`)
-- **Optional share links:** Cloudflare R2 (`lob-share-files`)
-- **Android:** Capacitor app, built automatically by GitHub Actions
-- **Android build tooling:** TypeScript is included because Capacitor loads `capacitor.config.ts`.
+## Repository
 
-## What it does
+- `public/` — responsive website, CSS, PWA shell and client logic.
+- `worker/` — Cloudflare Worker API, WebSocket signaling and Durable Objects.
+- `scripts/` — Pages bundling and Android native storage integration.
+- `android-icons/` — Android launcher assets.
+- `.github/workflows/` — Android build and GitHub Release publishing.
 
-- Pair devices with a six-digit code or QR code.
-- Ask the receiving device to approve a connection.
-- Send multiple files directly over an encrypted WebRTC data channel.
-- Show live server availability, ping, network state, transfer progress and transfer rate.
-- Let users choose their own device name.
-- Optionally upload a file to R2 to create a three-day download link.
-- Save received files into `Downloads/Lob` in the Android app.
-- Publish a public `Lob.apk` GitHub Release asset after each successful Android build.
+## Pairing
 
-Direct transfers do not upload file contents to Lob's Worker. The Worker only coordinates pairing and WebRTC signaling. The share-link option is different: files selected for links are stored in R2 temporarily.
+- Nearby devices are listed automatically when they share the same public internet egress IP. This usually happens when both devices use the same home Wi-Fi/router. It is not a guaranteed local Wi-Fi scan: VPNs, guest Wi-Fi, carrier NAT and shared office networks can affect matching. Ordinary browser pages cannot scan the local Wi-Fi network or read its SSID.
+- Devices on different networks pair with a four-digit PIN. There is no QR-code pairing flow. Nearby presence refreshes every three seconds, and devices that stop refreshing expire from the list after twenty seconds.
+- The remote peer's name is shown after pairing. The receiver must accept or decline each file offer before the sender begins sending file data.
 
-## Quick start
+## Network transport
 
-1. Create the public GitHub repository `https://github.com/sanchar303/lob-gpt`.
-2. Upload the contents of this folder to the repository root and commit to `main`.
-3. Create the R2 bucket `lob-share-files`.
-4. Connect this repository to a Cloudflare Worker named `lob-api` and deploy with `npm run deploy:worker`.
-5. Connect the same repository to Cloudflare Pages project `lob-gpt`, using `npm run pages:build` and output directory `dist`.
-6. Edit `public/config.js` with your actual Worker URL, Pages URL and GitHub Releases APK URL. Commit the change.
-7. GitHub Actions will build the Android APK and publish it as `Lob.apk` in a new latest Release.
+The live status area reports Worker latency and TURN configuration. Once connected, the transfer status identifies the selected path as direct or TURN-relayed. The Worker introduces peers and exchanges WebRTC signaling messages. File bytes use a DTLS-protected WebRTC data channel. STUN is configured as the fallback. For reliable connections across restrictive NATs and firewalls, add Cloudflare Realtime TURN credentials to the Worker as `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`; the Worker then issues short-lived ICE credentials to clients. TURN relays encrypted traffic only when a direct route cannot be used.
 
-Follow [DEPLOY.md](DEPLOY.md) for the exact settings.
+## Build
 
-## Android download URL
+```bash
+npm install
+npm run check
+npm run pages:build
+npm run android:setup
+npm run android:build
+```
 
-The `APK_URL` in `public/config.js` is already set for the public repository `sanchar303/lob-gpt`:
-
-`https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk`
-
-The Android workflow uploads that exact filename to a new GitHub Release after a successful build. The `/releases/latest/download/Lob.apk` URL stays stable as new builds are published. Keep the repository public for anonymous downloads. GitHub Actions artifacts are retained separately as a short-term build backup; they are not the public download link.
-
-## Important limitations
-
-- The current Android workflow creates a debug-signed APK for direct testing and sideloading, not a Play Store production release. For future production distribution, use a private release-signing key.
-- Direct transfers depend on the receiving browser's memory and on the two networks allowing WebRTC connectivity. This version does not include a TURN relay or automatic resume after a full connection loss.
-- Link metadata expires after three days; configure the R2 lifecycle rule described in `DEPLOY.md` to physically remove uploaded objects too.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+The Android app is built from the same web client with Capacitor. Capacitor 9 CSS safe-area insets keep content clear of Android status/navigation bars; the native shell reduces decorative animation and scroll anchoring to keep file-transfer performance smooth. On Android, the native storage bridge saves received files into `Downloads/Lob`.

@@ -53,7 +53,7 @@ In Cloudflare Dashboard:
 
 | Setting | Value |
 |---|---|
-| Project name | `lob` |
+| Project name | `lob-gpt` |
 | Production branch | `main` |
 | Framework preset | `None` |
 | Build command | `npm run pages:build` |
@@ -76,26 +76,41 @@ window.LOB_CONFIG = {
   WEB_BASE: 'https://lob-gpt.pages.dev',
   APK_URL: 'https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk',
   ICE_SERVERS: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:443'] },
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
   ]
 };
 ```
 
 Use the exact Worker hostname Cloudflare assigned. The APK URL is already configured for `sanchar303/lob-gpt`. The Pages project name is separate from the GitHub repository name: choose `lob-gpt` as the Pages project name if you want `https://lob-gpt.pages.dev`. Commit the actual Worker URL in `public/config.js`; Cloudflare will redeploy the website and Worker from the same repository.
 
+## 6. Optional but strongly recommended: enable TURN for cross-network reliability
+
+STUN-only connections cannot cross every NAT/firewall. Cloudflare TURN provides a relay fallback. The relay carries WebRTC-encrypted traffic and does not store the file. TURN is only used when a direct path cannot be negotiated.
+
+1. In Cloudflare, open **Realtime → TURN Server** and create a TURN key (production).
+2. Copy the returned key ID and secret. Store the secret securely; do not commit it to GitHub or `public/config.js`.
+3. Open **Workers & Pages → lob-api → Settings → Variables and Secrets**.
+4. Add these two values as encrypted secrets:
+   - `TURN_KEY_ID` = the TURN key ID (`uid`).
+   - `TURN_KEY_API_TOKEN` = the TURN key secret (`secret`).
+5. Save and redeploy the Worker.
+6. Open `https://lob-api.koirala57111.workers.dev/api/ice`. With TURN configured, the response should have `"turnAvailable":true` and an `iceServers` array containing TURN URLs.
+
+Without these secrets, Lob still uses STUN but some different-network connections may fail. The Worker rate-limits credential generation per public IP and issues short-lived credentials to the app. Cloudflare currently lists TURN usage at $0.05 per real-time GB outbound when used without the Realtime SFU, so enable it with that usage charge in mind.
+
 ## Android build dependency
 
 The project includes TypeScript as a development dependency because Capacitor reads `capacitor.config.ts`. After pulling this update, run `npm install` before `npx cap add android` or `npm run android:setup`.
 
-## 6. Automatic Android APK
+## 7. Automatic Android APK
 
 The workflow is at `.github/workflows/android-apk.yml`.
 
 1. Open your GitHub repository → **Actions**.
 2. Choose **Build Lob Android APK**.
 3. It runs automatically on relevant commits to `main`; you can also select **Run workflow**.
-4. After a successful build, the workflow uploads a short-term artifact and publishes a GitHub Release containing `Lob.apk`.
+4. After a successful build, the workflow uploads a short-term backup artifact and publishes a GitHub Release containing `Lob.apk`.
 5. The website's APK button uses this stable direct URL:
 
 `https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk`
@@ -104,18 +119,18 @@ The configured APK download URL is `https://github.com/sanchar303/lob-gpt/releas
 
 The workflow uses GitHub's built-in `GITHUB_TOKEN` with `contents: write`; no extra GitHub secret is required. The APK is debug-signed for sideload testing. It is not a Play Store release.
 
-## 7. R2 file cleanup
+## 8. R2 file cleanup
 
 Share links become unavailable after three days. To physically remove the file objects as well, configure an R2 lifecycle rule for prefix `shares/` and expire objects after 3 days. Configure a second rule for prefix `uploads/` at 1 day to clean up abandoned upload sessions.
 
-## 8. Test the project
+## 9. Test the project
 
-1. Open `https://lob-gpt.pages.dev` on two devices.
-2. On the first device, choose **Create connection**.
-3. Scan the QR code or type the six-digit code on the second device.
-4. Confirm the incoming request on the first device.
-5. Select a small test file and send it.
-6. Confirm the receiving device downloads it. On Android app builds it is saved into `Downloads/Lob`.
+1. Open `https://lob-gpt.pages.dev` on two devices using the same home Wi-Fi/router. Keep Lob open on both. Devices sharing the same public internet egress should appear in the nearby list within a few seconds.
+2. Select the other device by its displayed name. The peer identity appears on both screens when paired.
+3. On the sending device, choose a small test file and send it.
+4. On the receiving device, review the sender, filename and size. Tap **Accept file** or **Decline**. No file bytes are sent before acceptance.
+5. For devices on different networks, open **Use a PIN**, create a four-digit PIN on one device, and enter it on the other. There is no QR-code flow.
+6. Confirm the receiving device downloads the file. On Android app builds it is saved into `Downloads/Lob`.
 7. Test optional download links separately after R2 is bound.
 8. Test the APK download from the website after the first GitHub Actions run succeeds.
 
@@ -126,4 +141,4 @@ Share links become unavailable after three days. To physically remove the file o
 - **Durable Object deploy error:** confirm both Durable Object bindings and migrations in `wrangler.jsonc` are included.
 - **APK button disabled:** check that `APK_URL` is a valid HTTPS GitHub Release asset URL and that the first Android build has completed.
 - **Cannot download APK anonymously:** make the repository public or host the APK at another public HTTPS URL and put that URL in `APK_URL`.
-- **Direct connection fails on a strict network:** some NATs, VPNs, school networks and mobile carriers restrict peer-to-peer traffic. This version has STUN but no TURN relay; use a different network or a temporary download link.
+- **Direct connection fails on a strict network:** configure Cloudflare Realtime TURN as described below. Some NATs, VPNs, school networks and mobile carriers block direct peer-to-peer traffic. When TURN is configured, the client can use an encrypted relay route if a direct route is unavailable.

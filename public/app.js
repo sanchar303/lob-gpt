@@ -2,209 +2,108 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const API_STORAGE_KEY = 'lob.apiBase';
   const DEVICE_STORAGE_KEY = 'lob.deviceName';
-  const CHUNK_BYTES = 64 * 1024;
-  const SEND_BUFFER_LIMIT = 4 * 1024 * 1024;
-  const MAX_DIRECT_MOBILE = 500 * 1024 * 1024;
-  const MAX_DIRECT_DESKTOP = 2 * 1024 * 1024 * 1024;
+  const DEVICE_ID_KEY = 'lob.deviceId';
+  const API_STORAGE_KEY = 'lob.apiBase';
+  const CHUNK_BYTES = 48 * 1024;
+  const SEND_BUFFER_LIMIT = 1024 * 1024;
+  const NATIVE_WRITE_BATCH = 192 * 1024;
+  const MAX_DIRECT_MOBILE = 300 * 1024 * 1024;
+  const MAX_DIRECT_DESKTOP = 1024 * 1024 * 1024;
   const MAX_LINK_BYTES = 4 * 1024 * 1024 * 1024;
   const LINK_CHUNK_BYTES = 8 * 1024 * 1024;
-  const ROOM_CODE_MS = 10 * 60 * 1000;
+  const PIN_TTL_MS = 5 * 60 * 1000;
+  const PRESENCE_INTERVAL_MS = 3000;
+  const HEALTH_INTERVAL_MS = 30000;
 
   const state = {
     apiBase: '',
     deviceName: '',
-    role: null,
-    code: null,
+    deviceId: '',
+    roomCode: null,
     roomToken: null,
     roomSocket: null,
+    role: null,
+    sessionMode: null,
     peerConnection: null,
     dataChannel: null,
-    incomingRequest: null,
+    pendingCandidates: [],
+    remoteMaxReceive: 0,
+    peerName: 'Other device',
+    nearbyTimer: null,
+    nearbyDevices: [],
+    nearbyStarting: false,
+    nearbyRefreshing: false,
+    roomTimer: null,
+    healthTimer: null,
+    incomingOffer: null,
+    peerConnectionPromise: null,
+    connectionGeneration: 0,
+    iceServersCache: null,
+    iceServersExpiresAt: 0,
+    nearbySignature: '',
+    healthCheckInFlight: false,
+    isSending: false,
     selectedFiles: [],
     receiving: null,
-    roomExpiresAt: 0,
-    roomTimer: null,
-    transferWakeLock: null,
+    acceptedTransferId: null,
+    pendingOutgoingOffer: null,
+    progressPaintAt: 0,
+    writeWakeLock: null,
     toastTimer: null,
-    isSending: false,
-    pendingCandidates: [],
-    remoteMaxReceive: null,
-    peerName: 'Connected device',
-    healthCheckInFlight: false,
-    healthTimer: null,
-    lastHealthCheck: 0
+    intentionalSockets: new WeakSet(),
+    suppressNearbyRestart: false,
+    connectionTimeout: null
   };
 
   const ADJECTIVES = ['Lime', 'Silver', 'Quiet', 'Amber', 'Indigo', 'Swift', 'Misty', 'Coral', 'Nova', 'Arctic', 'Velvet', 'Solar'];
   const ANIMALS = ['Fox', 'Otter', 'Falcon', 'Panda', 'Lynx', 'Dolphin', 'Hawk', 'Koala', 'Tiger', 'Raven', 'Wolf', 'Heron'];
 
   function makeDeviceName() {
-    const a = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)];
-    const b = ANIMALS[Math.floor(Math.random() * ANIMALS.length)];
-    return `${a} ${b}`;
+    return `${ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)]} ${ANIMALS[Math.floor(Math.random() * ANIMALS.length)]}`;
+  }
+
+  function makeDeviceId() {
+    return crypto.randomUUID().replace(/-/g, '');
   }
 
   function getApiBase() {
     const saved = localStorage.getItem(API_STORAGE_KEY);
-    const configured = window.LOB_CONFIG?.API_BASE || window.FLICK_CONFIG?.API_BASE || '';
-    return (saved || configured || window.location.origin).replace(/\/$/, '');
-  }
-
-  function getWebBase() {
-    return String(window.LOB_CONFIG?.WEB_BASE || window.FLICK_CONFIG?.WEB_BASE || window.location.origin).replace(/\/$/, '');
-  }
-
-  async function api(path, options = {}) {
-    const response = await fetch(`${state.apiBase}${path}`, {
-      ...options,
-      headers: { ...(options.body instanceof Blob ? {} : { 'Content-Type': 'application/json' }), ...(options.headers || {}) }
-    });
-    let body;
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) body = await response.json();
-    else body = { error: await response.text() };
-    if (!response.ok) throw new Error(body.error || body.message || `Request failed (${response.status})`);
-    return body;
-  }
-
-  function showToast(message, duration = 2600) {
-    const toast = $('toast');
-    toast.textContent = message;
-    toast.classList.add('show');
-    clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => toast.classList.remove('show'), duration);
-  }
-
-  function setActivity(message) {
-    const activity = $('activityText');
-    if (activity) activity.textContent = message;
-    const now = new Date();
-    const stamp = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    if ($('activityTime')) $('activityTime').textContent = stamp;
-    if ($('liveUpdated')) $('liveUpdated').textContent = `Updated ${stamp}`;
-  }
-
-  function setConnectionStatus(label, connected = false) {
-    $('connectionStatusText').textContent = label;
-    $('connectionStatus').classList.toggle('connected', connected);
-    if (connected) {
-      $('transferMode').textContent = 'Direct & encrypted';
-      setActivity('Secure direct connection established. You can send files now.');
-    } else {
-      $('transferMode').textContent = 'Direct & encrypted';
-      setActivity(label);
-    }
+    const configured = window.LOB_CONFIG?.API_BASE || '';
+    return String(saved || configured || window.location.origin).replace(/\/$/, '');
   }
 
   function cleanDeviceName(value) {
     return String(value || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 28);
   }
 
-  function updateIdentity() {
-    const name = state.deviceName || 'This device';
-    $('yourDeviceName').textContent = name;
-    $('yourDeviceAvatar').textContent = name.trim().charAt(0).toUpperCase() || 'L';
+  function safeName(value) {
+    return String(value || 'file').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 180) || 'file';
   }
 
-  function updateNetworkInfo() {
-    const value = $('networkValue');
-    if (!navigator.onLine) {
-      value.textContent = 'Offline';
-      value.style.color = '#ff9cac';
-      return;
-    }
-    value.style.color = '';
-    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const type = connection?.effectiveType;
-    value.textContent = type ? `Online · ${String(type).toUpperCase()}` : 'Online · active';
-  }
-
-  async function checkServerHealth() {
-    if (state.healthCheckInFlight || document.visibilityState === 'hidden') return;
-    state.healthCheckInFlight = true;
-    const started = performance.now();
+  async function api(path, options = {}) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6500);
+    const timeout = setTimeout(() => controller.abort(), options.timeout || 12000);
+    const headers = new Headers(options.headers || {});
+    if (options.body && !(options.body instanceof Blob) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    headers.set('Accept', 'application/json');
     try {
-      const response = await fetch(`${state.apiBase}/api/health`, {
-        method: 'GET',
-        cache: 'no-store',
-        signal: controller.signal,
-        headers: { 'Accept': 'application/json' }
+      const response = await fetch(`${state.apiBase}${path}`, {
+        ...options,
+        headers,
+        signal: options.signal || controller.signal,
+        cache: 'no-store'
       });
-      if (!response.ok) throw new Error(`Server returned ${response.status}`);
-      const payload = await response.json();
-      if (!payload.ok) throw new Error('Health check was not confirmed.');
-      const latency = Math.max(1, Math.round(performance.now() - started));
-      $('serverStatus').classList.remove('offline');
-      $('serverStatus').classList.add('online');
-      $('serverStatusText').textContent = 'Server live';
-      $('serverLatency').textContent = `${latency} ms`;
-      $('serverValue').textContent = `Online · ${latency} ms`;
-      if ($('liveUpdated')) $('liveUpdated').textContent = `${latency} ms ping`;
-      state.lastHealthCheck = Date.now();
+      const type = response.headers.get('content-type') || '';
+      const payload = type.includes('application/json') ? await response.json() : { error: await response.text() };
+      if (!response.ok) throw new Error(payload.error || payload.message || `Request failed (${response.status})`);
+      return payload;
     } catch (error) {
-      const wasOnline = $('serverStatus').classList.contains('online');
-      $('serverStatus').classList.remove('online');
-      $('serverStatus').classList.add('offline');
-      $('serverStatusText').textContent = navigator.onLine ? 'Server offline' : 'No internet';
-      $('serverLatency').textContent = '—';
-      $('serverValue').textContent = navigator.onLine ? 'Not responding' : 'Offline';
-      if (!state.lastHealthCheck || wasOnline) setActivity('The connection service is not responding. Check your internet connection and Worker deployment.');
+      if (error.name === 'AbortError') throw new Error('The server took too long to respond. Check your connection and retry.');
+      throw error;
     } finally {
       clearTimeout(timeout);
-      state.healthCheckInFlight = false;
-      updateNetworkInfo();
     }
-  }
-
-  function initializeAndroidDownload() {
-    const link = $('androidDownloadButton');
-    const card = $('androidCard');
-    const isAndroid = /Android/i.test(navigator.userAgent);
-    const raw = window.LOB_CONFIG?.APK_URL || window.FLICK_CONFIG?.APK_URL || '';
-    card?.classList.toggle('android-detected', isAndroid);
-    if (!raw) {
-      $('androidBuildStatus').textContent = isAndroid
-        ? 'Android detected · the owner still needs to configure the public APK link.'
-        : 'Android app · APK link will appear here after it is configured.';
-      $('androidDownloadLabel').textContent = isAndroid ? 'APK coming soon' : 'APK link not set';
-      link.classList.add('is-disabled');
-      link.setAttribute('aria-disabled', 'true');
-      link.removeAttribute('href');
-      return;
-    }
-    try {
-      const url = new URL(raw);
-      if (url.protocol !== 'https:') throw new Error('HTTPS is required.');
-      link.href = url.toString();
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      link.classList.remove('is-disabled');
-      link.removeAttribute('aria-disabled');
-      $('androidBuildStatus').textContent = isAndroid
-        ? 'Android detected · download the latest Lob build.'
-        : 'Latest Android build · direct download.';
-      $('androidDownloadLabel').textContent = isAndroid ? 'Install Lob' : 'Download APK';
-    } catch {
-      $('androidBuildStatus').textContent = 'APK_URL must be a valid HTTPS download URL in public/config.js';
-      $('androidDownloadLabel').textContent = 'Check APK link';
-      link.classList.add('is-disabled');
-      link.setAttribute('aria-disabled', 'true');
-      link.removeAttribute('href');
-    }
-  }
-
-  function setProgress(percent, title, detail, size, rate = '') {
-    $('transferProgress').classList.remove('hidden');
-    $('progressTitle').textContent = title;
-    $('progressPercent').textContent = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
-    $('progressBar').style.width = `${Math.max(0, Math.min(100, percent))}%`;
-    $('progressDetail').textContent = detail || '';
-    $('progressSize').textContent = size || '';
-    if ($('progressRate')) $('progressRate').textContent = rate || '';
   }
 
   function formatBytes(bytes) {
@@ -216,8 +115,238 @@
     return `${value >= 10 || index === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
   }
 
-  function safeName(name) {
-    return String(name || 'file').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 220) || 'file';
+  function setActivity(message) {
+    if ($('activityText')) $('activityText').textContent = message;
+    const stamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if ($('activityTime')) $('activityTime').textContent = stamp;
+    if ($('liveUpdated')) $('liveUpdated').textContent = `Updated ${stamp}`;
+  }
+
+  function showToast(message, duration = 3000) {
+    const toast = $('toast');
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.add('show');
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => toast.classList.remove('show'), duration);
+  }
+
+  function updateIdentity() {
+    const name = state.deviceName || 'This device';
+    $('yourDeviceName').textContent = name;
+    $('yourDeviceAvatar').textContent = name.charAt(0).toUpperCase() || 'L';
+  }
+
+  function setConnectionStatus(label, kind = '') {
+    $('connectionStatusText').textContent = label;
+    $('connectionStatus').classList.toggle('online', kind === 'online');
+    $('connectionStatus').classList.toggle('connected', kind === 'connected');
+  }
+
+  function updateNetworkInfo() {
+    if (!navigator.onLine) {
+      $('nearbyState').textContent = 'No internet';
+      return;
+    }
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const type = conn?.effectiveType;
+    $('nearbyState').textContent = type ? `Online · ${String(type).toUpperCase()}` : 'Online';
+  }
+
+  async function checkServerHealth() {
+    if (state.healthCheckInFlight || document.visibilityState === 'hidden') return;
+    state.healthCheckInFlight = true;
+    const started = performance.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    try {
+      const response = await fetch(`${state.apiBase}/api/health`, { cache: 'no-store', signal: controller.signal, headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      if (!payload.ok) throw new Error('Health check failed');
+      const latency = Math.max(1, Math.round(performance.now() - started));
+      $('serverStatus').classList.add('online');
+      $('serverStatus').classList.remove('offline');
+      const relayReady = Boolean(payload.turnConfigured);
+      $('serverStatusText').textContent = relayReady ? 'Worker · TURN configured' : 'Worker online';
+      $('serverLatency').textContent = `${latency} ms`;
+      $('serverValue').textContent = relayReady
+        ? `Online · ${latency} ms · TURN configured`
+        : `Online · ${latency} ms · STUN only`;
+      $('liveUpdated').textContent = `${latency} ms response`;
+      document.documentElement.dataset.relay = relayReady ? 'ready' : 'stun-only';
+    } catch {
+      $('serverStatus').classList.remove('online');
+      $('serverStatus').classList.add('offline');
+      $('serverStatusText').textContent = navigator.onLine ? 'Service unavailable' : 'Offline';
+      $('serverLatency').textContent = '';
+      $('serverValue').textContent = navigator.onLine ? 'Not responding' : 'No internet';
+      $('nearbyState').textContent = 'Waiting for service';
+      document.documentElement.dataset.relay = 'unknown';
+    } finally {
+      clearTimeout(timeout);
+      state.healthCheckInFlight = false;
+      updateNetworkInfo();
+    }
+  }
+
+  function initializeAndroidDownload() {
+    const link = $('androidDownloadButton');
+    const isAndroid = /Android/i.test(navigator.userAgent);
+    const raw = window.LOB_CONFIG?.APK_URL || '';
+    $('androidCard').classList.toggle('android-detected', isAndroid);
+    if (!raw) {
+      $('androidBuildStatus').textContent = 'The public Android download has not been configured yet.';
+      $('androidDownloadLabel').textContent = 'APK unavailable';
+      link.classList.add('is-disabled');
+      link.setAttribute('aria-disabled', 'true');
+      link.removeAttribute('href');
+      return;
+    }
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:') throw new Error('HTTPS required');
+      link.href = url.toString();
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.classList.remove('is-disabled');
+      link.removeAttribute('aria-disabled');
+      $('androidBuildStatus').textContent = isAndroid ? 'Download the latest Android build.' : 'Latest Android build · direct download.';
+      $('androidDownloadLabel').textContent = isAndroid ? 'Install Lob' : 'Download APK';
+    } catch {
+      $('androidBuildStatus').textContent = 'The APK_URL in config.js is not a valid HTTPS URL.';
+      $('androidDownloadLabel').textContent = 'Check APK link';
+      link.classList.add('is-disabled');
+      link.setAttribute('aria-disabled', 'true');
+      link.removeAttribute('href');
+    }
+  }
+
+  function renderNearbyDevices(devices) {
+    const holder = $('nearbyDevices');
+    state.nearbyDevices = Array.isArray(devices) ? devices : [];
+    const signature = state.nearbyDevices.map((device) => `${device.deviceId}:${device.name}`).join('|');
+    if (signature === state.nearbySignature) {
+      $('nearbyEmpty').classList.toggle('hidden', state.nearbyDevices.length > 0);
+      $('nearbyState').textContent = state.nearbyDevices.length
+        ? `${state.nearbyDevices.length} device${state.nearbyDevices.length === 1 ? '' : 's'} found`
+        : (state.nearbyStarting ? 'Searching…' : 'Ready · scanning');
+      return;
+    }
+    state.nearbySignature = signature;
+    holder.replaceChildren();
+    $('nearbyEmpty').classList.toggle('hidden', state.nearbyDevices.length > 0);
+    $('nearbyState').textContent = state.nearbyDevices.length
+      ? `${state.nearbyDevices.length} device${state.nearbyDevices.length === 1 ? '' : 's'} found`
+      : (state.nearbyStarting ? 'Searching…' : 'Ready · scanning');
+    $('nearbyFootText').textContent = state.nearbyDevices.length
+      ? 'Select a device to pair. The other device will see your name.'
+      : 'This device is visible while Lob stays open.';
+
+    for (const device of state.nearbyDevices) {
+      const card = document.createElement('article');
+      card.className = 'nearby-device';
+      const avatar = document.createElement('span');
+      avatar.className = 'nearby-avatar';
+      avatar.textContent = String(device.name || 'D').charAt(0).toUpperCase();
+      const copy = document.createElement('span');
+      copy.className = 'nearby-device-copy';
+      const name = document.createElement('strong');
+      name.textContent = device.name || 'Nearby device';
+      const note = document.createElement('span');
+      note.textContent = 'Nearby · shared network';
+      copy.append(name, note);
+      const button = document.createElement('button');
+      button.className = 'nearby-connect';
+      button.type = 'button';
+      button.textContent = 'Connect';
+      button.addEventListener('click', () => connectNearbyDevice(device.deviceId, button));
+      card.append(avatar, copy, button);
+      holder.append(card);
+    }
+  }
+
+  async function startNearbyDiscovery() {
+    if (state.nearbyStarting || state.roomSocket || !navigator.onLine) return;
+    state.nearbyStarting = true;
+    setConnectionStatus('Starting discovery');
+    $('nearbyState').textContent = 'Starting…';
+    try {
+      const result = await api('/api/nearby/host', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId: state.deviceId, deviceName: state.deviceName })
+      });
+      state.roomCode = result.code;
+      state.roomToken = result.token;
+      state.role = 'host';
+      state.sessionMode = 'nearby';
+      await connectRoomSocket();
+      setConnectionStatus('Discoverable', 'online');
+      setActivity('This device is visible to Lob devices sharing the same public network connection.');
+      await pulseNearby();
+      clearInterval(state.nearbyTimer);
+      state.nearbyTimer = setInterval(pulseNearby, PRESENCE_INTERVAL_MS);
+    } catch (error) {
+      setConnectionStatus('Discovery unavailable');
+      $('nearbyState').textContent = 'Retrying…';
+      setActivity(`Nearby discovery could not start: ${error.message}`);
+      setTimeout(() => {
+        if (!state.roomSocket && navigator.onLine) startNearbyDiscovery();
+      }, 9000);
+    } finally {
+      state.nearbyStarting = false;
+    }
+  }
+
+  async function pulseNearby() {
+    if (state.nearbyRefreshing || state.sessionMode !== 'nearby' || !state.roomCode || !state.roomToken) return;
+    state.nearbyRefreshing = true;
+    try {
+      const result = await api('/api/nearby/pulse', {
+        method: 'POST',
+        timeout: 8000,
+        body: JSON.stringify({ deviceId: state.deviceId, deviceName: state.deviceName, code: state.roomCode, token: state.roomToken })
+      });
+      renderNearbyDevices(result.devices || []);
+      if (!state.peerConnection) setConnectionStatus('Discoverable', 'online');
+    } catch (error) {
+      if (/expired|session/i.test(error.message) && !state.peerConnection) {
+        stopNearbyTimers();
+        closeRoomSocket();
+        state.roomCode = null;
+        state.roomToken = null;
+        state.role = null;
+        state.sessionMode = null;
+        setTimeout(startNearbyDiscovery, 400);
+      } else {
+        $('nearbyState').textContent = 'Reconnecting…';
+      }
+    } finally {
+      state.nearbyRefreshing = false;
+    }
+  }
+
+  function stopNearbyTimers() {
+    clearInterval(state.nearbyTimer);
+    state.nearbyTimer = null;
+  }
+
+  async function unregisterNearby() {
+    if (!state.deviceId) return;
+    try { await api('/api/nearby/leave', { method: 'POST', timeout: 4500, body: JSON.stringify({ deviceId: state.deviceId }) }); }
+    catch { /* Presence expires naturally if the device disappears. */ }
+  }
+
+  async function stopNearbyDiscovery() {
+    stopNearbyTimers();
+    if (state.sessionMode === 'nearby' && state.role === 'host') {
+      await unregisterNearby();
+      closeRoomSocket();
+      state.roomCode = null;
+      state.roomToken = null;
+      state.role = null;
+      state.sessionMode = null;
+    }
   }
 
   function websocketUrl(code, token) {
@@ -230,31 +359,62 @@
 
   function connectRoomSocket() {
     return new Promise((resolve, reject) => {
-      const socket = new WebSocket(websocketUrl(state.code, state.roomToken));
+      if (!state.roomCode || !state.roomToken) return reject(new Error('The pairing session is missing its credentials.'));
+      const socket = new WebSocket(websocketUrl(state.roomCode, state.roomToken));
       state.roomSocket = socket;
-      const timeout = setTimeout(() => reject(new Error('The connection server did not respond.')), 12000);
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { socket.close(); } catch { /* ignored */ }
+        reject(new Error('The signaling service did not open a secure connection in time.'));
+      }, 12000);
+
       socket.addEventListener('open', () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
         if (state.role === 'guest') socket.send(JSON.stringify({ type: 'join-request', deviceName: state.deviceName }));
         resolve();
       }, { once: true });
       socket.addEventListener('error', () => {
         clearTimeout(timeout);
-        reject(new Error('Could not reach the connection server. Check your server URL and network.'));
-      }, { once: true });
+        if (!settled) {
+          settled = true;
+          reject(new Error('Could not connect to the signaling service. Verify the Worker URL and network.'));
+        }
+      });
       socket.addEventListener('message', handleRoomMessage);
       socket.addEventListener('close', () => {
-        if (state.roomSocket === socket && state.peerConnection) {
-          showToast('The pairing session closed. The direct connection may stop.');
+        clearTimeout(timeout);
+        if (state.roomSocket !== socket || state.intentionalSockets.has(socket)) return;
+        state.roomSocket = null;
+        if (state.peerConnection) {
+          setConnectionStatus('Signaling interrupted');
+          setActivity('The signaling connection closed. The direct data channel may continue, but pairing may need to restart.');
+          return;
+        }
+        if (state.role === 'host' && state.sessionMode === 'nearby' && navigator.onLine) {
+          setTimeout(() => {
+            if (!state.roomSocket && state.role === 'host' && state.sessionMode === 'nearby') {
+              connectRoomSocket().catch(() => {});
+            }
+          }, 1600);
         }
       });
     });
   }
 
+  function closeRoomSocket() {
+    const socket = state.roomSocket;
+    if (!socket) return;
+    state.intentionalSockets.add(socket);
+    try { socket.close(1000, 'Lob session ended'); } catch { /* ignored */ }
+    state.roomSocket = null;
+  }
+
   function sendRoomMessage(message) {
-    if (!state.roomSocket || state.roomSocket.readyState !== WebSocket.OPEN) {
-      throw new Error('The pairing session is no longer connected.');
-    }
+    if (!state.roomSocket || state.roomSocket.readyState !== WebSocket.OPEN) throw new Error('The pairing session is no longer connected.');
     state.roomSocket.send(JSON.stringify(message));
   }
 
@@ -262,172 +422,238 @@
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
 
-    if (message.type === 'peer-request') {
-      state.incomingRequest = message;
-      setActivity(`${message.deviceName || 'A device'} is asking to connect. Review the request before approving.`);
-      $('requestName').textContent = `${message.deviceName || 'A device'} wants to connect`;
-      $('requestAvatar').textContent = (message.deviceName || 'D').slice(0, 1).toUpperCase();
-      $('incomingRequest').classList.remove('hidden');
-      return;
-    }
-
     if (message.type === 'approved') {
       clearInterval(state.roomTimer);
-      $('roomExpiry').textContent = 'Connected';
-      state.peerName = state.role === 'guest' ? (message.hostName || 'Connected device') : (state.incomingRequest?.deviceName || 'Connected device');
-      setActivity('Device approved. Negotiating a secure direct route…');
-      $('incomingRequest').classList.add('hidden');
-      $('roomInstruction').textContent = 'Device approved. Establishing a direct connection…';
-      setConnectionStatus('Connecting…');
-      if (state.role === 'guest') startPeerConnection(true).catch(showToast);
-      else startPeerConnection(false).catch(showToast);
-      return;
-    }
-
-    if (message.type === 'rejected') {
-      $('incomingRequest').classList.add('hidden');
-      try { state.roomSocket?.close(); } catch { /* already closed */ }
-      cleanupPeer(false);
-      showToast('The other device declined the connection.');
+      state.roomTimer = null;
+      state.peerName = message.peerName || 'Other device';
+      $('peerDeviceName').textContent = state.peerName;
+      $('peerAvatar').textContent = state.peerName.charAt(0).toUpperCase() || 'D';
+      $('peerTitle').textContent = 'Paired and ready';
+      $('transferCard').classList.remove('hidden');
+      $('roomPanel').classList.add('hidden');
+      setActivity(`Paired with ${state.peerName}. Establishing the direct encrypted connection…`);
+      setConnectionStatus('Paired · connecting', 'connected');
+      if (!state.peerConnection) startPeerConnection(state.role === 'guest').catch((error) => showToast(error.message, 5000));
       return;
     }
 
     if (message.type === 'signal') {
-      handleSignal(message.payload).catch((error) => showToast(error.message));
+      handleSignal(message.payload).catch((error) => showToast(`Connection negotiation failed: ${error.message}`, 5000));
       return;
     }
 
     if (message.type === 'peer-left') {
       showToast('The other device disconnected.');
-      cleanupPeer(false);
-    }
-  }
-
-  async function createRoom() {
-    try {
-      $('createRoomButton').disabled = true;
-      state.role = 'host';
-      state.deviceName = state.deviceName || localStorage.getItem(DEVICE_STORAGE_KEY) || makeDeviceName();
-      localStorage.setItem(DEVICE_STORAGE_KEY, state.deviceName);
-      const result = await api('/api/room/create', { method: 'POST', body: JSON.stringify({ deviceName: state.deviceName }) });
-      state.code = result.code;
-      state.roomToken = result.token;
-      state.roomExpiresAt = Date.now() + ROOM_CODE_MS;
-      $('roomCode').textContent = result.code;
-      $('roomPanel').classList.remove('hidden');
-      $('roomInstruction').textContent = 'Enter this code on the other device, or scan the QR code.';
-      drawRoomQr(result.code);
-      updateRoomExpiry();
-      state.roomTimer = setInterval(updateRoomExpiry, 1000);
-      await connectRoomSocket();
-      setConnectionStatus('Waiting for device');
-      setActivity('Your code is active. Keep this screen open while the other device joins.');
-      showToast('Connection code created.');
-      setActivity('Code created. Waiting for another device to scan or join.');
-    } catch (error) {
-      cleanupPeer(true);
-      showToast(error.message, 4000);
-    } finally {
-      $('createRoomButton').disabled = false;
-    }
-  }
-
-  async function joinRoom(code) {
-    try {
-      const normalized = String(code || '').replace(/\D/g, '').slice(0, 6);
-      if (normalized.length !== 6) throw new Error('Enter all six digits of the connection code.');
-      $('joinForm').querySelector('button').disabled = true;
-      state.role = 'guest';
-      state.deviceName = state.deviceName || localStorage.getItem(DEVICE_STORAGE_KEY) || makeDeviceName();
-      localStorage.setItem(DEVICE_STORAGE_KEY, state.deviceName);
-      const result = await api('/api/room/join', { method: 'POST', body: JSON.stringify({ code: normalized, deviceName: state.deviceName }) });
-      state.code = normalized;
-      state.roomToken = result.token;
-      state.roomExpiresAt = Date.now() + ROOM_CODE_MS;
-      await connectRoomSocket();
-      $('roomPanel').classList.add('hidden');
-      setConnectionStatus('Waiting for approval');
-      showToast('Request sent. Approve it on the other device.');
-    } catch (error) {
-      cleanupPeer(true);
-      showToast(error.message, 4000);
-    } finally {
-      $('joinForm').querySelector('button').disabled = false;
-    }
-  }
-
-  function drawRoomQr(code) {
-    const holder = $('roomQr');
-    holder.innerHTML = '';
-    if (!window.QRCode || typeof window.QRCode.toCanvas !== 'function') {
-      holder.innerHTML = '<span class="qr-placeholder">QR</span>';
+      cleanupSession(true);
       return;
     }
-    const joinUrl = new URL('/', getWebBase());
-    joinUrl.searchParams.set('join', code);
-    const canvas = document.createElement('canvas');
-    holder.appendChild(canvas);
-    window.QRCode.toCanvas(canvas, joinUrl.toString(), { width: 100, margin: 0, errorCorrectionLevel: 'M', color: { dark: '#101d30', light: '#ffffff' } }, (error) => {
-      if (error) holder.innerHTML = '<span class="qr-placeholder">QR</span>';
-    });
+
+    if (message.type === 'error') showToast(message.message || 'The pairing service reported an error.');
   }
 
-  function updateRoomExpiry() {
+  async function createPinRoom() {
+    const button = $('createRoomButton');
+    button.disabled = true;
+    try {
+      await stopNearbyDiscovery();
+      cleanupPeerConnection();
+      const result = await api('/api/room/create', { method: 'POST', body: JSON.stringify({ deviceName: state.deviceName }) });
+      state.roomCode = result.code;
+      state.roomToken = result.token;
+      state.role = 'host';
+      state.sessionMode = 'pin';
+      state.roomExpiresAt = Date.now() + PIN_TTL_MS;
+      $('roomCode').textContent = result.code;
+      $('roomPanel').classList.remove('hidden');
+      $('roomInstruction').textContent = 'Share this four-digit PIN with the person you want to connect to.';
+      $('roomExpiry').textContent = 'Expires in 05:00';
+      updatePinExpiry();
+      clearInterval(state.roomTimer);
+      state.roomTimer = setInterval(updatePinExpiry, 1000);
+      await connectRoomSocket();
+      setConnectionStatus('PIN ready', 'online');
+      setActivity('Your four-digit PIN is ready. Keep Lob open until the other device enters it.');
+    } catch (error) {
+      showToast(error.message, 5000);
+      cleanupSession(false);
+      setTimeout(startNearbyDiscovery, 500);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function joinPin(code) {
+    const normalized = String(code || '').replace(/\D/g, '').slice(0, 4);
+    if (normalized.length !== 4) {
+      showToast('Enter all four digits of the PIN.');
+      return;
+    }
+    const button = $('joinForm').querySelector('button');
+    button.disabled = true;
+    try {
+      await stopNearbyDiscovery();
+      cleanupPeerConnection();
+      const result = await api('/api/room/join', {
+        method: 'POST',
+        body: JSON.stringify({ code: normalized, deviceName: state.deviceName })
+      });
+      state.roomCode = normalized;
+      state.roomToken = result.token;
+      state.role = 'guest';
+      state.sessionMode = 'pin';
+      await connectRoomSocket();
+      setConnectionStatus('Pairing…', 'online');
+      setActivity('PIN accepted. Pairing with the device that created it…');
+    } catch (error) {
+      showToast(error.message, 5000);
+      cleanupSession(false);
+      setTimeout(startNearbyDiscovery, 500);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function connectNearbyDevice(targetId, button) {
+    if (!targetId || state.peerConnection) return;
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    try {
+      await stopNearbyDiscovery();
+      const result = await api('/api/nearby/connect', {
+        method: 'POST',
+        body: JSON.stringify({ targetId, deviceName: state.deviceName })
+      });
+      state.roomCode = result.code;
+      state.roomToken = result.token;
+      state.role = 'guest';
+      state.sessionMode = 'nearby';
+      state.peerName = result.peerName || 'Nearby device';
+      await connectRoomSocket();
+      setConnectionStatus('Pairing…', 'online');
+      setActivity(`Requesting a direct pairing with ${state.peerName}…`);
+    } catch (error) {
+      showToast(error.message, 5000);
+      cleanupSession(false);
+      setTimeout(startNearbyDiscovery, 500);
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Connect';
+    }
+  }
+
+  function updatePinExpiry() {
     const remaining = Math.max(0, state.roomExpiresAt - Date.now());
     const minutes = Math.floor(remaining / 60000).toString().padStart(2, '0');
     const seconds = Math.floor((remaining % 60000) / 1000).toString().padStart(2, '0');
-    $('roomExpiry').textContent = remaining > 0 ? `Expires in ${minutes}:${seconds}` : 'Code expired';
+    $('roomExpiry').textContent = remaining > 0 ? `Expires in ${minutes}:${seconds}` : 'PIN expired';
     if (remaining <= 0) {
       clearInterval(state.roomTimer);
-      showToast('Connection code expired. Create a new one.');
+      showToast('This PIN expired. Create a new one.');
+      cleanupSession(false);
+      setTimeout(startNearbyDiscovery, 500);
     }
   }
 
-  async function startPeerConnection(createOffer) {
-    if (state.peerConnection) state.peerConnection.close();
-    const iceServers = window.LOB_CONFIG?.ICE_SERVERS || window.FLICK_CONFIG?.ICE_SERVERS || [{ urls: 'stun:stun.l.google.com:19302' }];
-    const pc = new RTCPeerConnection({ iceServers });
-    state.peerConnection = pc;
-    state.pendingCandidates = state.pendingCandidates || [];
-    state.remoteMaxReceive = null;
+  function fallbackIceServers() {
+    const configured = window.LOB_CONFIG?.ICE_SERVERS;
+    if (Array.isArray(configured) && configured.length) return configured;
+    return [
+      { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:443'] },
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
+    ];
+  }
 
-    pc.onicecandidate = (event) => {
-      if (event.candidate && state.roomSocket?.readyState === WebSocket.OPEN) {
-        sendRoomMessage({ type: 'signal', payload: { kind: 'candidate', candidate: event.candidate } });
+  async function loadIceServers() {
+    if (state.iceServersCache && Date.now() < state.iceServersExpiresAt) return state.iceServersCache;
+    try {
+      const result = await api('/api/ice', { timeout: 8500 });
+      if (Array.isArray(result.iceServers) && result.iceServers.length) {
+        state.iceServersCache = result.iceServers;
+        state.iceServersExpiresAt = Date.now() + Math.max(60, Number(result.ttl || 86400) - 600) * 1000;
+        if (!result.turnAvailable) {
+          $('transferMode').textContent = 'Direct · STUN only';
+        }
+        return state.iceServersCache;
       }
-    };
-    pc.ondatachannel = (event) => bindDataChannel(event.channel);
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        $('transferCard').classList.remove('hidden');
-        $('peerTitle').textContent = 'Ready to send';
-        $('peerDeviceName').textContent = state.peerName || 'Connected device';
-        $('peerAvatar').textContent = $('peerDeviceName').textContent.slice(0, 1).toUpperCase();
-        setConnectionStatus('Connected', true);
-        $('roomPanel').classList.add('hidden');
-        $('connectionCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        keepScreenAwake();
-        showToast('Direct connection established.');
-        setActivity(`Connected to ${state.peerName}. Choose files to send directly.`);
-      } else if (pc.connectionState === 'failed') {
-        setConnectionStatus('Connection failed');
-        showToast('A direct route could not be established. This network may block peer-to-peer traffic.');
-        setActivity('Direct connection failed. Try another network or use a download link.');
-      } else if (pc.connectionState === 'disconnected') {
-        setConnectionStatus('Reconnecting…');
-      }
-    };
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') setConnectionStatus('Direct route unavailable');
-    };
-
-    if (createOffer) {
-      const channel = pc.createDataChannel('lob-files', { ordered: true });
-      bindDataChannel(channel);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      sendRoomMessage({ type: 'signal', payload: { kind: 'description', description: pc.localDescription } });
+    } catch (error) {
+      console.warn('Could not load relay credentials; using configured STUN servers:', error);
     }
+    return fallbackIceServers();
+  }
+
+  function startPeerConnection(createOffer) {
+    if (state.peerConnection && state.peerConnection.connectionState !== 'closed') return Promise.resolve(state.peerConnection);
+    if (state.peerConnectionPromise) return state.peerConnectionPromise;
+
+    const generation = state.connectionGeneration;
+    const operation = (async () => {
+      const iceServers = await loadIceServers();
+      if (generation !== state.connectionGeneration) return null;
+      if (state.peerConnection && state.peerConnection.connectionState !== 'closed') return state.peerConnection;
+
+      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 2, bundlePolicy: 'max-bundle' });
+      state.peerConnection = pc;
+      state.pendingCandidates = [];
+      state.remoteMaxReceive = 0;
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && state.roomSocket?.readyState === WebSocket.OPEN) {
+          try { sendRoomMessage({ type: 'signal', payload: { kind: 'candidate', candidate: event.candidate } }); }
+          catch (error) { console.warn('ICE candidate could not be signaled:', error); }
+        }
+      };
+      pc.ondatachannel = (event) => bindDataChannel(event.channel);
+      pc.onconnectionstatechange = () => {
+        if (state.peerConnection !== pc) return;
+        if (pc.connectionState === 'connected') {
+          clearTimeout(state.connectionTimeout);
+          $('transferCard').classList.remove('hidden');
+          $('peerTitle').textContent = 'Connected and ready';
+          $('peerDeviceName').textContent = state.peerName;
+          $('peerAvatar').textContent = state.peerName.charAt(0).toUpperCase() || 'D';
+          setConnectionStatus('Connected', 'connected');
+          $('transferMode').textContent = 'Checking route…';
+          updateConnectionPath(pc);
+          keepScreenAwake();
+          showToast(`Connected to ${state.peerName}.`);
+          setActivity(`Connected to ${state.peerName}. Choose files to send. The receiver approves each file first.`);
+        } else if (pc.connectionState === 'connecting') {
+          setConnectionStatus('Securing connection…', 'online');
+        } else if (pc.connectionState === 'disconnected') {
+          setConnectionStatus('Reconnecting…');
+          setActivity('The direct route briefly dropped. Lob is checking the connection again…');
+        } else if (pc.connectionState === 'failed') {
+          clearTimeout(state.connectionTimeout);
+          setConnectionStatus('Connection unavailable');
+          setActivity('A direct route could not be established. Check whether TURN relay is configured, or use a temporary download link.');
+          showToast('Could not establish a direct connection. This network may block peer-to-peer traffic.', 6000);
+        } else if (pc.connectionState === 'closed') {
+          setConnectionStatus('Disconnected');
+        }
+      };
+
+      state.connectionTimeout = setTimeout(() => {
+        if (state.peerConnection === pc && pc.connectionState !== 'connected' && pc.connectionState !== 'failed') {
+          setActivity('Still negotiating a secure route. Restricted networks may require TURN relay; no file has been uploaded.');
+        }
+      }, 18000);
+
+      if (createOffer) {
+        const channel = pc.createDataChannel('lob-files', { ordered: true });
+        bindDataChannel(channel);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (state.roomSocket?.readyState !== WebSocket.OPEN) throw new Error('The signaling connection closed before negotiation finished.');
+        sendRoomMessage({ type: 'signal', payload: { kind: 'description', description: pc.localDescription } });
+      }
+      return pc;
+    })();
+
+    state.peerConnectionPromise = operation;
+    operation.finally(() => {
+      if (state.peerConnectionPromise === operation) state.peerConnectionPromise = null;
+    }).catch(() => {});
+    return operation;
   }
 
   async function handleSignal(payload) {
@@ -436,8 +662,9 @@
       if (!state.peerConnection) await startPeerConnection(false);
       const pc = state.peerConnection;
       await pc.setRemoteDescription(payload.description);
-      for (const candidate of state.pendingCandidates.splice(0)) {
-        try { await pc.addIceCandidate(candidate); } catch (error) { console.warn('Could not add queued ICE candidate', error); }
+      const queued = state.pendingCandidates.splice(0);
+      for (const candidate of queued) {
+        try { await pc.addIceCandidate(candidate); } catch (error) { console.warn('Queued ICE candidate rejected:', error); }
       }
       if (payload.description.type === 'offer') {
         const answer = await pc.createAnswer();
@@ -447,78 +674,173 @@
       return;
     }
     if (payload.kind === 'candidate' && payload.candidate) {
-      if (!state.peerConnection || !state.peerConnection.remoteDescription) { state.pendingCandidates.push(payload.candidate); return; }
-      try { await state.peerConnection.addIceCandidate(payload.candidate); }
-      catch (error) { console.warn('Could not add ICE candidate', error); }
+      if (!state.peerConnection || !state.peerConnection.remoteDescription) {
+        state.pendingCandidates.push(payload.candidate);
+      } else {
+        try { await state.peerConnection.addIceCandidate(payload.candidate); }
+        catch (error) { console.warn('ICE candidate rejected:', error); }
+      }
+    }
+  }
+
+
+  async function updateConnectionPath(pc) {
+    try {
+      const stats = await pc.getStats();
+      let selectedPair = null;
+      for (const report of stats.values()) {
+        if (report.type === 'transport' && report.selectedCandidatePairId) {
+          selectedPair = stats.get(report.selectedCandidatePairId) || null;
+          if (selectedPair) break;
+        }
+      }
+      if (!selectedPair) {
+        selectedPair = [...stats.values()].find((report) =>
+          report.type === 'candidate-pair' &&
+          report.state === 'succeeded' &&
+          (report.selected || report.nominated)
+        ) || null;
+      }
+      const local = selectedPair?.localCandidateId ? stats.get(selectedPair.localCandidateId) : null;
+      const remote = selectedPair?.remoteCandidateId ? stats.get(selectedPair.remoteCandidateId) : null;
+      const relay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+      if (state.peerConnection !== pc || pc.connectionState !== 'connected') return;
+      $('transferMode').textContent = relay ? 'Encrypted · TURN relay' : 'Encrypted · direct';
+    } catch (error) {
+      console.debug('Could not identify the selected connection route:', error);
+      if (state.peerConnection === pc && pc.connectionState === 'connected') {
+        $('transferMode').textContent = 'Encrypted connection';
+      }
     }
   }
 
   function bindDataChannel(channel) {
+    if (state.dataChannel && state.dataChannel !== channel) {
+      try { state.dataChannel.close(); } catch { /* ignore */ }
+    }
     state.dataChannel = channel;
     channel.binaryType = 'arraybuffer';
-    channel.bufferedAmountLowThreshold = 1024 * 1024;
+    channel.bufferedAmountLowThreshold = 512 * 1024;
     channel.onopen = () => {
-      const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 700;
+      const mobile = isMobileDevice();
       channel.send(JSON.stringify({ type: 'hello', maxReceive: mobile ? MAX_DIRECT_MOBILE : MAX_DIRECT_DESKTOP }));
       $('sendFilesButton').disabled = true;
       $('transferCard').classList.remove('hidden');
-      setConnectionStatus('Connected', true);
+      setConnectionStatus('Connected', 'connected');
     };
     channel.onclose = () => {
       $('sendFilesButton').disabled = true;
+      if (state.pendingOutgoingOffer) {
+        state.pendingOutgoingOffer.finish(false, 'The direct connection closed.');
+      }
       setConnectionStatus('Disconnected');
     };
-    channel.onerror = () => showToast('The file channel encountered an error.');
+    channel.onerror = () => showToast('The direct file channel encountered an error.');
     channel.onmessage = receiveDataMessage;
+  }
+
+  function isMobileDevice() {
+    return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 700;
+  }
+
+  function paintProgress(percent, title, detail, size, rate = '') {
+    const now = performance.now();
+    if (percent < 100 && now - state.progressPaintAt < 100) return;
+    state.progressPaintAt = now;
+    $('transferProgress').classList.remove('hidden');
+    $('progressTitle').textContent = title;
+    $('progressPercent').textContent = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
+    $('progressBar').style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    $('progressDetail').textContent = detail || '';
+    $('progressSize').textContent = size || '';
+    $('progressRate').textContent = rate || '';
   }
 
   function receiveDataMessage(event) {
     if (typeof event.data === 'string') {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+
       if (message.type === 'hello') {
         state.remoteMaxReceive = Number(message.maxReceive) || MAX_DIRECT_MOBILE;
         $('sendFilesButton').disabled = state.selectedFiles.length === 0 || !state.dataChannel || state.dataChannel.readyState !== 'open';
         return;
       }
+
+      if (message.type === 'file-offer') {
+        if (state.incomingOffer) {
+          try { state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId: message.transferId, accepted: false, reason: 'Receiver is reviewing another file.' })); } catch { /* channel closed */ }
+          return;
+        }
+        state.incomingOffer = {
+          transferId: String(message.transferId || ''),
+          name: safeName(message.name),
+          size: Number(message.size) || 0,
+          mime: message.mime || 'application/octet-stream'
+        };
+        $('offerSender').textContent = state.peerName;
+        $('offeredFileName').textContent = state.incomingOffer.name;
+        $('offeredFileSize').textContent = formatBytes(state.incomingOffer.size);
+        $('fileOfferModal').classList.remove('hidden');
+        $('fileOfferModal').setAttribute('aria-hidden', 'false');
+        setActivity(`${state.peerName} wants to send ${state.incomingOffer.name}. Waiting for your decision.`);
+        $('acceptFileButton').focus({ preventScroll: true });
+        return;
+      }
+
+      if (message.type === 'file-decision') {
+        const pending = state.pendingOutgoingOffer;
+        if (pending && pending.transferId === message.transferId) pending.finish(Boolean(message.accepted), message.reason || '');
+        return;
+      }
+
       if (message.type === 'file-start') {
-        const storage = (window.LobNative || window.FlickNative)?.isNativePlatform?.() ? (window.LobStorage || window.FlickStorage) : null;
-        const receiving = {
+        if (!state.acceptedTransferId || message.transferId !== state.acceptedTransferId) return;
+        const native = (window.LobNative || window.FlickNative)?.isNativePlatform?.() ? (window.LobStorage || window.FlickStorage) : null;
+        const fileState = {
+          transferId: message.transferId,
           name: safeName(message.name),
           size: Number(message.size) || 0,
           mime: message.mime || 'application/octet-stream',
-          chunks: storage ? null : [],
+          chunks: native ? null : [],
           received: 0,
           startedAt: performance.now(),
-          nativeStorage: storage,
+          nativeStorage: native,
           nativeId: null,
+          nativeChunks: [],
+          nativeQueuedBytes: 0,
           writePromise: Promise.resolve()
         };
-        if (storage) {
-          receiving.writePromise = storage.begin({ name: receiving.name, mimeType: receiving.mime }).then((result) => {
-            receiving.nativeId = result.id;
+        state.receiving = fileState;
+        state.acceptedTransferId = null;
+        if (native) {
+          fileState.writePromise = native.begin({ name: fileState.name, mimeType: fileState.mime }).then((result) => {
+            fileState.nativeId = result.id;
           });
         }
-        state.receiving = receiving;
-        $('transferProgress').classList.remove('hidden');
-        setProgress(0, `Receiving ${receiving.name}`, 'Preparing the download…', `0 / ${formatBytes(receiving.size)}`);
+        paintProgress(0, `Receiving ${fileState.name}`, 'Starting the accepted download…', `0 / ${formatBytes(fileState.size)}`);
+        setActivity(`Receiving ${fileState.name} from ${state.peerName}…`);
         return;
       }
-      if (message.type === 'file-end' && state.receiving) {
+
+      if (message.type === 'file-end' && state.receiving && message.transferId === state.receiving.transferId) {
         const file = state.receiving;
         state.receiving = null;
         finishReceivedFile(file);
         return;
       }
+
       if (message.type === 'transfer-complete') {
-        showToast('All files received.');
-        $('progressDetail').textContent = 'Transfer complete';
+        showToast('Transfer session finished.');
+        $('progressDetail').textContent = 'Transfer session finished';
+        setActivity('The sender finished the selected files.');
         return;
       }
+
       if (message.type === 'transfer-error') {
-        showToast(message.message || 'The sender could not complete the transfer.', 4000);
+        showToast(message.message || 'The sender could not complete the transfer.', 5000);
+        return;
       }
-      return;
     }
 
     if (state.receiving && (event.data instanceof ArrayBuffer || event.data instanceof Blob)) {
@@ -526,41 +848,21 @@
       const part = event.data;
       const partSize = part.byteLength ?? part.size ?? 0;
       if (file.nativeStorage) {
+        const append = part instanceof Blob ? part.arrayBuffer() : Promise.resolve(part);
         file.writePromise = file.writePromise.then(async () => {
-          const buffer = part instanceof Blob ? await part.arrayBuffer() : part;
-          await file.nativeStorage.append({ id: file.nativeId, base64: arrayBufferToBase64(buffer) });
+          const buffer = await append;
+          file.nativeChunks.push(new Uint8Array(buffer));
+          file.nativeQueuedBytes += buffer.byteLength;
+          if (file.nativeQueuedBytes >= NATIVE_WRITE_BATCH) await flushNativeChunks(file);
         });
       } else {
         file.chunks.push(part);
       }
       file.received += partSize;
       const pct = file.size ? file.received / file.size * 100 : 100;
-      const elapsed = Math.max(0.25, (performance.now() - file.startedAt) / 1000);
-      const rate = `${formatBytes(file.received / elapsed)}/s`;
-      setProgress(pct, `Receiving ${file.name}`, file.nativeStorage ? 'Saving directly to your phone…' : 'Receiving directly from the other device…', `${formatBytes(file.received)} / ${formatBytes(file.size)}`, rate);
+      const elapsed = Math.max(.25, (performance.now() - file.startedAt) / 1000);
+      paintProgress(pct, `Receiving ${file.name}`, file.nativeStorage ? 'Saving to Downloads/Lob…' : 'Receiving directly from the other device…', `${formatBytes(file.received)} / ${formatBytes(file.size)}`, `${formatBytes(file.received / elapsed)}/s`);
     }
-  }
-
-  function finishReceivedFile(file) {
-    if (file.nativeStorage) {
-      file.writePromise.then(async () => {
-        const saved = await file.nativeStorage.finish({ id: file.nativeId });
-        setProgress(100, 'File received', saved.location || 'Saved in Downloads/Lob', formatBytes(file.received), 'Complete');
-        showToast(`Saved ${file.name} to your phone.`);
-      }).catch(async (error) => {
-        try { if (file.nativeId) await file.nativeStorage.cancel({ id: file.nativeId }); } catch { /* ignore cleanup errors */ }
-        showToast(`Could not save ${file.name}: ${error.message}`, 6000);
-      });
-      return;
-    }
-
-    const blob = new Blob(file.chunks, { type: file.mime });
-    downloadBlob(blob, file.name).then((location) => {
-      setProgress(100, 'File received', location || 'Saved to your downloads', formatBytes(blob.size), 'Complete');
-      showToast(`Received ${file.name}`);
-    }).catch((error) => {
-      showToast(`Received ${file.name}, but could not save it: ${error.message}`, 6000);
-    });
   }
 
   function arrayBufferToBase64(buffer) {
@@ -573,22 +875,101 @@
     return btoa(binary);
   }
 
-  function downloadBlob(blob, name) {
-    return new Promise((resolve, reject) => {
+  async function flushNativeChunks(file) {
+    if (!file.nativeChunks.length || !file.nativeStorage || !file.nativeId) return file.writePromise;
+    const chunks = file.nativeChunks.splice(0);
+    const total = file.nativeQueuedBytes;
+    file.nativeQueuedBytes = 0;
+    const merged = new Uint8Array(total);
+    let cursor = 0;
+    for (const chunk of chunks) { merged.set(chunk, cursor); cursor += chunk.byteLength; }
+    const payload = arrayBufferToBase64(merged.buffer);
+    await file.nativeStorage.append({ id: file.nativeId, base64: payload });
+  }
+
+  async function finishReceivedFile(file) {
+    if (file.nativeStorage) {
       try {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = name;
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
-        resolve('Saved to your downloads');
+        await file.writePromise;
+        if (file.nativeChunks.length) await flushNativeChunks(file);
+        const saved = await file.nativeStorage.finish({ id: file.nativeId });
+        paintProgress(100, 'File received', saved.location || 'Saved in Downloads/Lob', formatBytes(file.received), 'Complete');
+        showToast(`Saved ${file.name} to Downloads/Lob.`);
+        setActivity(`Received ${file.name} and saved it to your phone.`);
       } catch (error) {
-        reject(error);
+        try { if (file.nativeId) await file.nativeStorage.cancel({ id: file.nativeId }); } catch { /* ignore */ }
+        showToast(`Could not save ${file.name}: ${error.message}`, 6000);
       }
+      return;
+    }
+
+    try {
+      const blob = new Blob(file.chunks, { type: file.mime });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      link.style.display = 'none';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      paintProgress(100, 'File received', 'Saved to your downloads', formatBytes(blob.size), 'Complete');
+      showToast(`Received ${file.name}.`);
+      setActivity(`Received ${file.name}. Check your Downloads folder.`);
+    } catch (error) {
+      showToast(`Received ${file.name}, but could not save it: ${error.message}`, 6000);
+    }
+  }
+
+  function showFileOffer(offer) {
+    if (!state.incomingOffer) return;
+    if (!state.dataChannel || state.dataChannel.readyState !== 'open') return;
+    try {
+      state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId: offer.transferId, accepted: true }));
+      state.acceptedTransferId = offer.transferId;
+      setActivity(`Accepted ${offer.name}. The download is starting.`);
+    } catch (error) {
+      showToast(`Could not accept this file: ${error.message}`);
+    }
+    state.incomingOffer = null;
+    $('fileOfferModal').classList.add('hidden');
+    $('fileOfferModal').setAttribute('aria-hidden', 'true');
+  }
+
+  function declineFileOffer() {
+    const offer = state.incomingOffer;
+    if (!offer) return;
+    try { state.dataChannel?.send(JSON.stringify({ type: 'file-decision', transferId: offer.transferId, accepted: false, reason: 'The receiver declined this file.' })); }
+    catch { /* channel may be closed */ }
+    state.incomingOffer = null;
+    $('fileOfferModal').classList.add('hidden');
+    $('fileOfferModal').setAttribute('aria-hidden', 'true');
+    setActivity('You declined the incoming file. No file data was transferred.');
+    showToast('File declined.');
+  }
+
+  function requestFileDecision(file, transferId) {
+    if (!state.dataChannel || state.dataChannel.readyState !== 'open') return Promise.resolve({ accepted: false, reason: 'The direct connection is closed.' });
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted, reason = '') => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (state.pendingOutgoingOffer?.transferId === transferId) state.pendingOutgoingOffer = null;
+        resolve({ accepted, reason });
+      };
+      const timer = setTimeout(() => finish(false, 'The receiver did not respond in time.'), 90000);
+      state.pendingOutgoingOffer = { transferId, finish };
+      state.dataChannel.send(JSON.stringify({
+        type: 'file-offer',
+        transferId,
+        name: file.name,
+        size: file.size,
+        mime: file.type || 'application/octet-stream'
+      }));
+      setActivity(`Waiting for ${state.peerName} to accept ${file.name}…`);
     });
   }
 
@@ -605,7 +986,7 @@
 
   function renderSelectedFiles() {
     const holder = $('selectedFiles');
-    holder.innerHTML = '';
+    holder.replaceChildren();
     if (!state.selectedFiles.length) {
       holder.classList.add('hidden');
       $('sendFilesButton').disabled = true;
@@ -615,24 +996,46 @@
     state.selectedFiles.forEach((file, index) => {
       const row = document.createElement('div');
       row.className = 'file-row';
-      row.innerHTML = `<span class="file-glyph">↗</span><span class="file-details"><strong></strong><span></span></span><button class="file-remove" type="button" aria-label="Remove file">×</button>`;
-      row.querySelector('strong').textContent = file.name;
-      row.querySelector('.file-details span').textContent = formatBytes(file.size);
-      row.querySelector('button').addEventListener('click', () => {
-        state.selectedFiles.splice(index, 1);
-        renderSelectedFiles();
-      });
-      holder.appendChild(row);
+      const glyph = document.createElement('span');
+      glyph.className = 'file-glyph';
+      glyph.textContent = '↗';
+      const detail = document.createElement('span');
+      detail.className = 'file-details';
+      const name = document.createElement('strong');
+      name.textContent = file.name;
+      const size = document.createElement('span');
+      size.textContent = formatBytes(file.size);
+      detail.append(name, size);
+      const remove = document.createElement('button');
+      remove.className = 'file-remove';
+      remove.type = 'button';
+      remove.textContent = '×';
+      remove.setAttribute('aria-label', `Remove ${file.name}`);
+      remove.addEventListener('click', () => { state.selectedFiles.splice(index, 1); renderSelectedFiles(); });
+      row.append(glyph, detail, remove);
+      holder.append(row);
     });
-    $('sendFilesButton').disabled = !state.dataChannel || state.dataChannel.readyState !== 'open' || state.remoteMaxReceive == null || state.isSending;
+    $('sendFilesButton').disabled = !state.dataChannel || state.dataChannel.readyState !== 'open' || !state.remoteMaxReceive || state.isSending;
   }
 
   function waitForBuffer(channel) {
+    if (channel.readyState !== 'open') return Promise.reject(new Error('The file connection closed.'));
     if (channel.bufferedAmount <= SEND_BUFFER_LIMIT) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Transfer timed out while waiting for the connection.')), 30000);
-      const onLow = () => { clearTimeout(timeout); channel.removeEventListener('bufferedamountlow', onLow); resolve(); };
+      let finished = false;
+      const done = (error) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        channel.removeEventListener('bufferedamountlow', onLow);
+        channel.removeEventListener('close', onClose);
+        if (error) reject(error); else resolve();
+      };
+      const onLow = () => done();
+      const onClose = () => done(new Error('The file connection closed while sending.'));
+      const timeout = setTimeout(() => done(new Error('The network is too slow to continue this transfer.')), 30000);
       channel.addEventListener('bufferedamountlow', onLow, { once: true });
+      channel.addEventListener('close', onClose, { once: true });
     });
   }
 
@@ -641,140 +1044,151 @@
     const files = [...state.selectedFiles];
     if (!files.length) return;
     const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
-    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.innerWidth < 700;
-    const localMax = isMobile ? MAX_DIRECT_MOBILE : MAX_DIRECT_DESKTOP;
-    const maxDirect = Math.min(localMax, state.remoteMaxReceive || localMax);
+    const isMobile = isMobileDevice();
+    const maxDirect = Math.min(isMobile ? MAX_DIRECT_MOBILE : MAX_DIRECT_DESKTOP, state.remoteMaxReceive || MAX_DIRECT_MOBILE);
     if (totalBytes > maxDirect) {
-      showToast(`For this device, keep direct transfers below ${formatBytes(maxDirect)}. Use a download link for larger files.`, 4500);
+      showToast(`This device can receive up to ${formatBytes(maxDirect)} directly. Use a temporary link for larger files.`, 5000);
       return;
     }
 
     state.isSending = true;
     $('sendFilesButton').disabled = true;
     let sentBytes = 0;
-    const transferStartedAt = performance.now();
-    setActivity(`Sending ${files.length} file${files.length === 1 ? '' : 's'} to ${state.peerName}…`);
+    let sentFiles = 0;
+    let declinedFiles = 0;
+    const startedAt = performance.now();
+    setActivity(`Ready to send ${files.length} file${files.length === 1 ? '' : 's'} to ${state.peerName}. Each file needs approval.`);
+
     try {
       for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
         const file = files[fileIndex];
+        if (!state.dataChannel || state.dataChannel.readyState !== 'open') throw new Error('The other device disconnected.');
+        const transferId = crypto.randomUUID();
+        const decision = await requestFileDecision(file, transferId);
+        if (!decision.accepted) {
+          declinedFiles += 1;
+          showToast(decision.reason || `${file.name} was declined.`, 3500);
+          continue;
+        }
+
         const channel = state.dataChannel;
-        if (!channel || channel.readyState !== 'open') throw new Error('The other device disconnected during transfer.');
-        channel.send(JSON.stringify({ type: 'file-start', name: file.name, size: file.size, mime: file.type || 'application/octet-stream', index: fileIndex, total: files.length }));
+        channel.send(JSON.stringify({ type: 'file-start', transferId, name: file.name, size: file.size, mime: file.type || 'application/octet-stream' }));
         let offset = 0;
         while (offset < file.size) {
           await waitForBuffer(channel);
-          if (channel.readyState !== 'open') throw new Error('The other device disconnected during transfer.');
           const end = Math.min(offset + CHUNK_BYTES, file.size);
           const chunk = await file.slice(offset, end).arrayBuffer();
           channel.send(chunk);
           offset = end;
           sentBytes += chunk.byteLength;
           const pct = totalBytes ? sentBytes / totalBytes * 100 : 100;
-          const elapsed = Math.max(0.25, (performance.now() - transferStartedAt) / 1000);
-          const rate = `${formatBytes(sentBytes / elapsed)}/s`;
-          setProgress(pct, `Sending ${file.name}`, `File ${fileIndex + 1} of ${files.length}`, `${formatBytes(sentBytes)} / ${formatBytes(totalBytes)}`, rate);
+          const elapsed = Math.max(.25, (performance.now() - startedAt) / 1000);
+          paintProgress(pct, `Sending ${file.name}`, `File ${fileIndex + 1} of ${files.length}`, `${formatBytes(sentBytes)} / ${formatBytes(totalBytes)}`, `${formatBytes(sentBytes / elapsed)}/s`);
         }
-        channel.send(JSON.stringify({ type: 'file-end' }));
+        channel.send(JSON.stringify({ type: 'file-end', transferId }));
+        sentFiles += 1;
       }
-      state.dataChannel.send(JSON.stringify({ type: 'transfer-complete' }));
-      setProgress(100, 'Transfer sent', 'Sent over the direct connection.', formatBytes(totalBytes), 'Complete');
+      state.dataChannel.send(JSON.stringify({ type: 'transfer-complete', sentFiles, declinedFiles }));
+      if (sentFiles > 0) paintProgress(100, 'Transfer complete', `${sentFiles} file${sentFiles === 1 ? '' : 's'} sent`, formatBytes(sentBytes), 'Complete');
       state.selectedFiles = [];
       renderSelectedFiles();
-      showToast('Files sent directly.');
-      setActivity(`Sent ${files.length} file${files.length === 1 ? '' : 's'} · ${formatBytes(totalBytes)} transferred.`);
+      showToast(`${sentFiles} sent · ${declinedFiles} declined.`);
+      setActivity(`Finished sending. ${sentFiles} sent, ${declinedFiles} declined.`);
     } catch (error) {
-      try { state.dataChannel?.send(JSON.stringify({ type: 'transfer-error', message: error.message })); } catch { /* channel may be closed */ }
-      showToast(error.message, 4500);
+      try { state.dataChannel?.send(JSON.stringify({ type: 'transfer-error', message: error.message })); } catch { /* closed */ }
+      showToast(error.message, 5000);
     } finally {
       state.isSending = false;
-      $('sendFilesButton').disabled = !state.dataChannel || state.dataChannel.readyState !== 'open' || state.remoteMaxReceive == null || state.selectedFiles.length === 0;
+      $('sendFilesButton').disabled = !state.dataChannel || state.dataChannel.readyState !== 'open' || !state.remoteMaxReceive || !state.selectedFiles.length;
     }
   }
 
   async function keepScreenAwake() {
-    try {
-      if ('wakeLock' in navigator) state.transferWakeLock = await navigator.wakeLock.request('screen');
-    } catch { /* Wake lock is optional and browser dependent. */ }
+    try { if ('wakeLock' in navigator && !state.writeWakeLock) state.writeWakeLock = await navigator.wakeLock.request('screen'); }
+    catch { /* optional */ }
   }
 
   async function releaseScreenAwake() {
-    try { await state.transferWakeLock?.release(); } catch { /* ignored */ }
-    state.transferWakeLock = null;
+    try { await state.writeWakeLock?.release(); } catch { /* ignored */ }
+    state.writeWakeLock = null;
   }
 
-  function cleanupPeer(closeRoom = true) {
-    if (state.roomSocket) {
-      if (closeRoom && state.roomSocket.readyState === WebSocket.OPEN) {
-        try { state.roomSocket.send(JSON.stringify({ type: 'leave' })); } catch { /* ignored */ }
-      }
-      try { state.roomSocket.close(); } catch { /* ignored */ }
-    }
+  function cleanupPeerConnection() {
+    state.connectionGeneration += 1;
+    state.peerConnectionPromise = null;
+    clearTimeout(state.connectionTimeout);
     try { state.dataChannel?.close(); } catch { /* ignored */ }
     try { state.peerConnection?.close(); } catch { /* ignored */ }
-    state.roomSocket = null;
     state.dataChannel = null;
     state.peerConnection = null;
-    state.roomToken = null;
-    state.code = null;
-    state.role = null;
-    state.incomingRequest = null;
-    state.receiving = null;
     state.pendingCandidates = [];
-    state.remoteMaxReceive = null;
-    state.peerName = 'Connected device';
-    clearInterval(state.roomTimer);
-    $('incomingRequest').classList.add('hidden');
-    $('roomPanel').classList.add('hidden');
+    state.remoteMaxReceive = 0;
+    state.receiving = null;
+    state.acceptedTransferId = null;
+    state.incomingOffer = null;
+    if (state.pendingOutgoingOffer) state.pendingOutgoingOffer.finish(false, 'The connection ended.');
+    state.pendingOutgoingOffer = null;
     $('transferCard').classList.add('hidden');
     $('transferProgress').classList.add('hidden');
-    $('roomCode').textContent = '------';
+    $('fileOfferModal').classList.add('hidden');
+    $('fileOfferModal').setAttribute('aria-hidden', 'true');
     $('sendFilesButton').disabled = true;
-    setConnectionStatus('Not connected');
     releaseScreenAwake();
+  }
+
+  async function cleanupSession(restartNearby = true) {
+    stopNearbyTimers();
+    clearInterval(state.roomTimer);
+    cleanupPeerConnection();
+    await unregisterNearby();
+    closeRoomSocket();
+    state.roomCode = null;
+    state.roomToken = null;
+    state.role = null;
+    state.sessionMode = null;
+    state.peerName = 'Other device';
+    state.selectedFiles = [];
+    renderSelectedFiles();
+    $('roomPanel').classList.add('hidden');
+    $('connectionStatusText').textContent = 'Discovering';
+    setConnectionStatus('Discovering');
+    $('transferMode').textContent = 'Encrypted direct';
+    setActivity('Disconnected. Looking for nearby devices again…');
+    if (restartNearby && navigator.onLine) setTimeout(startNearbyDiscovery, 500);
   }
 
   async function createShareLink() {
     const file = $('linkFileInput').files?.[0];
     if (!file) return;
-    if (file.size > MAX_LINK_BYTES) {
-      showToast('The current maximum link upload size is 4 GB.', 4000);
-      return;
-    }
+    if (file.size > MAX_LINK_BYTES) { showToast('The current maximum link upload size is 4 GB.'); return; }
     $('createLinkButton').disabled = true;
     $('linkProgress').classList.remove('hidden');
     $('linkResult').classList.add('hidden');
     $('linkProgressTitle').textContent = 'Preparing upload';
     $('linkProgressPercent').textContent = '0%';
     $('linkProgressBar').style.width = '0%';
-    const uploadStartedAt = performance.now();
-    setActivity(`Uploading ${file.name} for a temporary download link. This is the only flow that stores your file.`);
+    const startedAt = performance.now();
+    setActivity(`Uploading ${file.name} for a temporary link. This is the only flow that stores your file.`);
     try {
-      const init = await api('/api/share/init', {
-        method: 'POST',
-        body: JSON.stringify({ name: file.name, size: file.size, type: file.type || 'application/octet-stream' })
-      });
+      const init = await api('/api/share/init', { method: 'POST', body: JSON.stringify({ name: file.name, size: file.size, type: file.type || 'application/octet-stream' }) });
       const chunkSize = Number(init.chunkSize) || LINK_CHUNK_BYTES;
       const totalChunks = Math.ceil(file.size / chunkSize);
       for (let index = 0; index < totalChunks; index += 1) {
         const start = index * chunkSize;
         const end = Math.min(start + chunkSize, file.size);
-        const chunk = file.slice(start, end);
-        await fetch(`${state.apiBase}/api/share/chunk?id=${encodeURIComponent(init.id)}&token=${encodeURIComponent(init.token)}&index=${index}`, {
-          method: 'PUT',
-          body: chunk,
-          headers: { 'Content-Type': 'application/octet-stream' }
-        }).then(async (response) => {
-          if (!response.ok) {
-            let body = {};
-            try { body = await response.json(); } catch { /* non-json error */ }
-            throw new Error(body.error || `Upload failed (${response.status})`);
-          }
+        const response = await fetch(`${state.apiBase}/api/share/chunk?id=${encodeURIComponent(init.id)}&token=${encodeURIComponent(init.token)}&index=${index}`, {
+          method: 'PUT', body: file.slice(start, end), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store'
         });
-        const pct = (end / file.size) * 100;
+        if (!response.ok) {
+          let error = {};
+          try { error = await response.json(); } catch { /* non-json */ }
+          throw new Error(error.error || `Upload failed (${response.status}).`);
+        }
+        const elapsed = Math.max(.25, (performance.now() - startedAt) / 1000);
+        const pct = end / file.size * 100;
         $('linkProgressTitle').textContent = 'Uploading file';
         $('linkProgressPercent').textContent = `${Math.round(pct)}%`;
         $('linkProgressBar').style.width = `${pct}%`;
-        const elapsed = Math.max(0.25, (performance.now() - uploadStartedAt) / 1000);
         $('linkProgressRate').textContent = `${formatBytes(end / elapsed)}/s`;
         $('linkProgressSize').textContent = `${formatBytes(end)} / ${formatBytes(file.size)}`;
       }
@@ -784,83 +1198,70 @@
       $('linkProgressBar').style.width = '100%';
       $('shareUrlText').textContent = complete.url;
       $('linkResult').classList.remove('hidden');
-      showToast('Download link created. It expires in 3 days.');
-      setActivity(`Download link created for ${file.name}. It expires in 3 days.`);
+      setActivity(`Download link created for ${file.name}. It expires in three days.`);
+      showToast('Download link created. It expires in three days.');
     } catch (error) {
       $('linkProgressTitle').textContent = 'Upload failed';
-      showToast(error.message, 4500);
+      showToast(error.message, 5000);
     } finally {
       $('createLinkButton').disabled = false;
     }
   }
 
   function openSettings() {
-    $('deviceNameInput').value = state.deviceName || '';
-    $('apiBaseInput').value = localStorage.getItem(API_STORAGE_KEY) || window.LOB_CONFIG?.API_BASE || window.FLICK_CONFIG?.API_BASE || '';
+    $('deviceNameInput').value = state.deviceName;
+    $('apiBaseInput').value = localStorage.getItem(API_STORAGE_KEY) || state.apiBase;
     $('settingsModal').classList.remove('hidden');
     $('settingsModal').setAttribute('aria-hidden', 'false');
-    $('deviceNameInput').focus();
+    $('deviceNameInput').focus({ preventScroll: true });
   }
 
-  function saveSettings() {
+  async function saveSettings() {
     const nextName = cleanDeviceName($('deviceNameInput').value);
-    if (!nextName || nextName.length < 2) {
-      showToast('Choose a device name with at least 2 characters.');
-      $('deviceNameInput').focus();
+    if (nextName.length < 2) { showToast('Choose a name with at least two characters.'); return; }
+    const nextApi = $('apiBaseInput').value.trim().replace(/\/$/, '');
+    try {
+      if (nextApi) {
+        const url = new URL(nextApi);
+        if (!['https:', 'http:'].includes(url.protocol)) throw new Error();
+      }
+    } catch {
+      showToast('Enter a valid HTTPS Worker URL.');
       return;
     }
-    const value = $('apiBaseInput').value.trim().replace(/\/$/, '');
-    if (value) {
-      try {
-        const url = new URL(value);
-        if (!['https:', 'http:'].includes(url.protocol)) throw new Error();
-      } catch {
-        showToast('Enter a valid http or https server URL.');
-        return;
-      }
-      localStorage.setItem(API_STORAGE_KEY, value);
-    } else {
-      localStorage.removeItem(API_STORAGE_KEY);
-    }
+    await cleanupSession(false);
+    if (nextApi) localStorage.setItem(API_STORAGE_KEY, nextApi); else localStorage.removeItem(API_STORAGE_KEY);
     state.apiBase = getApiBase();
     state.deviceName = nextName;
     localStorage.setItem(DEVICE_STORAGE_KEY, nextName);
-    localStorage.removeItem('flick.deviceName');
     updateIdentity();
-    checkServerHealth();
-    setActivity(`This device will appear as ${nextName}.`);
     $('settingsModal').classList.add('hidden');
     $('settingsModal').setAttribute('aria-hidden', 'true');
+    checkServerHealth();
     showToast('Settings saved.');
+    setTimeout(startNearbyDiscovery, 400);
   }
 
   function bindEvents() {
-    $('createRoomButton').addEventListener('click', createRoom);
-    $('joinForm').addEventListener('submit', (event) => {
-      event.preventDefault();
-      joinRoom($('joinCodeInput').value);
+    $('createRoomButton').addEventListener('click', createPinRoom);
+    $('joinForm').addEventListener('submit', (event) => { event.preventDefault(); joinPin($('joinCodeInput').value); });
+    $('joinCodeInput').addEventListener('input', (event) => { event.target.value = event.target.value.replace(/\D/g, '').slice(0, 4); });
+    $('togglePinPanel').addEventListener('click', () => {
+      const panel = $('pinPanel');
+      const willOpen = panel.classList.contains('hidden');
+      panel.classList.toggle('hidden', !willOpen);
+      $('togglePinPanel').setAttribute('aria-expanded', String(willOpen));
+      $('togglePinPanel').innerHTML = willOpen ? 'Hide PIN options <span>↑</span>' : 'Use a PIN <span>→</span>';
     });
-    $('joinCodeInput').addEventListener('input', (event) => { event.target.value = event.target.value.replace(/\D/g, '').slice(0, 6); });
-    $('acceptRequestButton').addEventListener('click', () => {
-      try {
-        sendRoomMessage({ type: 'approve' });
-        setConnectionStatus('Connecting…');
-        $('incomingRequest').classList.add('hidden');
-        $('roomInstruction').textContent = 'Device approved. Establishing a direct connection…';
-        startPeerConnection(false).catch((error) => showToast(error.message));
-      } catch (error) { showToast(error.message); }
-    });
-    $('denyRequestButton').addEventListener('click', () => {
-      try { sendRoomMessage({ type: 'reject' }); } catch { /* session may have closed */ }
-      $('incomingRequest').classList.add('hidden');
-      showToast('Connection request declined.');
-    });
+    $('refreshNearbyButton').addEventListener('click', () => pulseNearby());
     $('copyCodeButton').addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(state.code || ''); showToast('Code copied.'); }
-      catch { showToast(`Connection code: ${state.code}`); }
+      try { await navigator.clipboard.writeText(state.roomCode || ''); showToast('PIN copied.'); }
+      catch { showToast(`Your PIN is ${state.roomCode}.`); }
     });
-    $('cancelRoomButton').addEventListener('click', () => cleanupPeer(true));
-    $('disconnectButton').addEventListener('click', () => { cleanupPeer(true); showToast('Disconnected.'); });
+    $('cancelRoomButton').addEventListener('click', () => cleanupSession(true));
+    $('disconnectButton').addEventListener('click', () => cleanupSession(true));
+    $('acceptFileButton').addEventListener('click', () => { if (state.incomingOffer) showFileOffer(state.incomingOffer); });
+    $('declineFileButton').addEventListener('click', declineFileOffer);
     $('dropzone').addEventListener('click', (event) => { if (!event.target.closest('button')) $('fileInput').click(); });
     $('dropzone').addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); $('fileInput').click(); } });
     $('browseButton').addEventListener('click', (event) => { event.stopPropagation(); $('fileInput').click(); });
@@ -882,43 +1283,63 @@
     });
     $('settingsButton').addEventListener('click', openSettings);
     $('editNameButton').addEventListener('click', openSettings);
-    $('closeSettingsButton').addEventListener('click', () => $('settingsModal').classList.add('hidden'));
-    $('settingsModal').addEventListener('click', (event) => { if (event.target === $('settingsModal')) $('settingsModal').classList.add('hidden'); });
+    $('closeSettingsButton').addEventListener('click', () => {
+      $('settingsModal').classList.add('hidden');
+      $('settingsModal').setAttribute('aria-hidden', 'true');
+    });
+    $('settingsModal').addEventListener('click', (event) => {
+      if (event.target === $('settingsModal')) {
+        $('settingsModal').classList.add('hidden');
+        $('settingsModal').setAttribute('aria-hidden', 'true');
+      }
+    });
     $('saveSettingsButton').addEventListener('click', saveSettings);
-    document.addEventListener('visibilitychange', async () => {
+    document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         checkServerHealth();
         updateNetworkInfo();
-        if (state.peerConnection?.connectionState === 'connected' && !state.transferWakeLock) keepScreenAwake();
+        if (state.sessionMode === 'nearby' && state.role === 'host') pulseNearby();
+        if (state.peerConnection?.connectionState === 'connected') keepScreenAwake();
       }
     });
-    window.addEventListener('online', () => { updateNetworkInfo(); checkServerHealth(); setActivity('Internet connection restored. Checking the signal service…'); });
-    window.addEventListener('offline', () => { updateNetworkInfo(); setActivity('You are offline. Reconnect to continue pairing or creating links.'); });
+    window.addEventListener('online', () => {
+      updateNetworkInfo();
+      checkServerHealth();
+      if (!state.roomSocket && !state.peerConnection) startNearbyDiscovery();
+      setActivity('Internet connection restored. Looking for nearby devices…');
+    });
+    window.addEventListener('offline', () => {
+      updateNetworkInfo();
+      $('nearbyState').textContent = 'No internet';
+      setActivity('You are offline. Reconnect to discover devices or use a PIN.');
+    });
     const connectionInfo = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
     connectionInfo?.addEventListener?.('change', updateNetworkInfo);
-    window.addEventListener('beforeunload', () => cleanupPeer(true));
+    window.addEventListener('pagehide', () => {
+      stopNearbyTimers();
+      if (state.deviceId && state.apiBase) {
+        const payload = new Blob([JSON.stringify({ deviceId: state.deviceId })], { type: 'application/json' });
+        navigator.sendBeacon?.(`${state.apiBase}/api/nearby/leave`, payload);
+      }
+    });
   }
 
   function init() {
     state.apiBase = getApiBase();
-    state.deviceName = localStorage.getItem(DEVICE_STORAGE_KEY) || localStorage.getItem('flick.deviceName') || makeDeviceName();
-    state.deviceName = cleanDeviceName(state.deviceName) || makeDeviceName();
+    state.deviceName = cleanDeviceName(localStorage.getItem(DEVICE_STORAGE_KEY) || localStorage.getItem('flick.deviceName') || makeDeviceName()) || makeDeviceName();
+    state.deviceId = localStorage.getItem(DEVICE_ID_KEY) || makeDeviceId();
     localStorage.setItem(DEVICE_STORAGE_KEY, state.deviceName);
+    localStorage.setItem(DEVICE_ID_KEY, state.deviceId);
     localStorage.removeItem('flick.deviceName');
     updateIdentity();
     updateNetworkInfo();
     initializeAndroidDownload();
     bindEvents();
     checkServerHealth();
-    state.healthTimer = setInterval(checkServerHealth, 20000);
-    const codeFromQr = new URLSearchParams(window.location.search).get('join');
-    if (codeFromQr) {
-      $('joinCodeInput').value = codeFromQr.replace(/\D/g, '').slice(0, 6);
-      history.replaceState({}, '', window.location.pathname);
-      setTimeout(() => $('joinForm').requestSubmit(), 250);
-    }
+    state.healthTimer = setInterval(checkServerHealth, HEALTH_INTERVAL_MS);
+    setTimeout(startNearbyDiscovery, 650);
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-      navigator.serviceWorker.register('/sw.js').catch((error) => console.warn('Service worker registration skipped', error));
+      navigator.serviceWorker.register('/sw.js').catch((error) => console.warn('Service worker registration skipped:', error));
     }
   }
 

@@ -12,7 +12,7 @@ window.LOB_CONFIG = {
   WEB_BASE: 'https://lob-gpt.pages.dev',
   APK_URL: 'https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk',
   ICE_SERVERS: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
+    { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:443'] },
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
   ]
 };
