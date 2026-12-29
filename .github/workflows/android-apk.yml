@@ -1,0 +1,82 @@
+name: Build Lob Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'public/**'
+      - 'android-icons/**'
+      - 'worker/**'
+      - 'capacitor.config.ts'
+      - 'package.json'
+      - 'scripts/**'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lob-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and publish Android app
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install packages
+        run: npm install
+
+      - name: Check and build web assets
+        run: |
+          npm run check
+          npm run pages:build
+
+      - name: Generate Android project, Lob app icon and native Downloads support
+        run: |
+          npx cap add android
+          node scripts/patch-android.mjs
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug
+
+      - name: Prepare public APK asset
+        run: |
+          mkdir -p release
+          cp android/app/build/outputs/apk/debug/app-debug.apk release/Lob.apk
+
+      - name: Keep a workflow artifact as a build backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: lob-android-debug-apk
+          path: release/Lob.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish or update the latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="lob-android-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" release/Lob.apk \
+            --title "Lob for Android · build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automatically built from commit ${GITHUB_SHA}. Download Lob.apk to install Lob on Android." \
+            --latest \
+            --target "$GITHUB_SHA"
