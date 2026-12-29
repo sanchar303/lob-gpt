@@ -37,7 +37,7 @@ In Cloudflare Dashboard:
 4. Save and deploy. `wrangler.jsonc` creates the Durable Object bindings and references the `lob-share-files` R2 bucket.
 5. Your Worker URL will look like:
 
-`https://lob-api.YOUR-SUBDOMAIN.workers.dev`
+`https://lob-api.koirala57111.workers.dev`
 
 6. Test it by opening `/api/health` at that Worker URL. It should return JSON containing `"ok":true`.
 
@@ -72,7 +72,7 @@ Open `public/config.js` in GitHub and replace the example values:
 
 ```js
 window.LOB_CONFIG = {
-  API_BASE: 'https://lob-api.YOUR-SUBDOMAIN.workers.dev',
+  API_BASE: 'https://lob-api.koirala57111.workers.dev',
   WEB_BASE: 'https://lob-gpt.pages.dev',
   APK_URL: 'https://github.com/sanchar303/lob-gpt/releases/latest/download/Lob.apk',
   ICE_SERVERS: [

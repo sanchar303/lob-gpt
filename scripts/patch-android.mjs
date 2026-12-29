@@ -196,17 +196,34 @@ public class LobStoragePlugin extends Plugin {
 writeFileSync(pluginPath, pluginSource);
 
 if (!activity.includes('LobStoragePlugin.class')) {
+  // Capacitor 9's generated MainActivity already overrides onCreate() to
+  // enable edge-to-edge. Register our plugin immediately BEFORE super.onCreate
+  // so BridgeActivity includes it when it initializes the native bridge.
   if (!activity.includes('import android.os.Bundle;')) {
     activity = activity.replace(/(package\s+[\w.]+;\s*)/, '$1\nimport android.os.Bundle;\n');
   }
-  activity = activity.replace(/public class MainActivity extends BridgeActivity\s*\{\s*\}/, `public class MainActivity extends BridgeActivity {
-    @Override
-    public void onCreate(Bundle savedInstanceState) {
-        registerPlugin(LobStoragePlugin.class);
-        super.onCreate(savedInstanceState);
+
+  const superOnCreate = activity.match(/(^[ \t]*)super\.onCreate\(\s*([\w]+)\s*\)\s*;/m);
+  if (superOnCreate) {
+    const indent = superOnCreate[1];
+    activity = activity.replace(
+      superOnCreate[0],
+      `${indent}registerPlugin(LobStoragePlugin.class);\n${superOnCreate[0]}`
+    );
+  } else {
+    // Older/minimal Capacitor templates may have an empty MainActivity class.
+    // Add an onCreate override without replacing any existing class contents.
+    const classOpening = /public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{/;
+    const classMatch = activity.match(classOpening);
+    if (!classMatch) {
+      throw new Error('Could not locate the MainActivity class extending BridgeActivity.');
     }
-}`);
-  if (!activity.includes('LobStoragePlugin.class')) {
+    const insertionPoint = classMatch.index + classMatch[0].length;
+    const method = `\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        registerPlugin(LobStoragePlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n`;
+    activity = activity.slice(0, insertionPoint) + method + activity.slice(insertionPoint);
+  }
+
+  if (!activity.includes('registerPlugin(LobStoragePlugin.class);')) {
     throw new Error('Could not add LobStoragePlugin registration to MainActivity.java.');
   }
   writeFileSync(mainActivityPath, activity);
