@@ -5,10 +5,10 @@ This repository contains the website, Worker backend, and Android app. You uploa
 ## 1. GitHub repository
 
 1. Create a new public repository named `lob-gpt` under `sanchar303`: `https://github.com/sanchar303/lob-gpt`.
-2. Extract the project ZIP.
-3. Upload the **contents** of the `lob-project` folder to the repository root. Do not upload the outer folder itself.
-4. Make sure `.github`, `android-icons`, `public`, `worker`, `scripts`, `package.json`, `capacitor.config.ts` and `wrangler.jsonc` are at the top level.
-5. Commit to the `main` branch.
+2. Extract the updated project ZIP. Its project files are already at the ZIP root.
+3. Copy the **contents of the extracted folder** into the root of your existing `lob-gpt` repository, replacing files with the same names. Keep the repository's hidden `.git` folder. Do not create a nested `lob-gpt-main` folder.
+4. Make sure `.github`, `android-icons`, `public`, `worker`, `scripts`, `package.json`, `capacitor.config.ts` and `wrangler.jsonc` are at the repository top level.
+5. Commit and push the changes to the `main` branch.
 
 ## 2. Create the R2 bucket
 
@@ -84,7 +84,7 @@ window.LOB_CONFIG = {
 
 Use the exact Worker hostname Cloudflare assigned. The APK URL is already configured for `sanchar303/lob-gpt`. The Pages project name is separate from the GitHub repository name: choose `lob-gpt` as the Pages project name if you want `https://lob-gpt.pages.dev`. Commit the actual Worker URL in `public/config.js`; Cloudflare will redeploy the website and Worker from the same repository.
 
-## 6. Optional but strongly recommended: enable TURN for cross-network reliability
+## 6. TURN for cross-network reliability
 
 STUN-only connections cannot cross every NAT/firewall. Cloudflare TURN provides a relay fallback. The relay carries WebRTC-encrypted traffic and does not store the file. TURN is only used when a direct path cannot be negotiated.
 
@@ -97,7 +97,7 @@ STUN-only connections cannot cross every NAT/firewall. Cloudflare TURN provides 
 5. Save and redeploy the Worker.
 6. Open `https://lob-api.koirala57111.workers.dev/api/ice`. With TURN configured, the response should have `"turnAvailable":true` and an `iceServers` array containing TURN URLs.
 
-Without these secrets, Lob still uses STUN but some different-network connections may fail. The Worker rate-limits credential generation per public IP and issues short-lived credentials to the app. Cloudflare currently lists TURN usage at $0.05 per real-time GB outbound when used without the Realtime SFU, so enable it with that usage charge in mind.
+Without these secrets, Lob still uses STUN but some different-network connections may fail. The Worker rate-limits credential generation per public IP and issues short-lived credentials to the app. Cloudflare currently lists TURN usage at $0.05 per real-time GB outbound when used without the Realtime SFU, so account for that usage charge. If you have already configured `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`, do not create new keys; verify `/api/ice` reports `"turnAvailable":true`.
 
 ## Android build dependency
 
@@ -125,14 +125,14 @@ Share links become unavailable after three days. To physically remove the file o
 
 ## 9. Test the project
 
-1. Open `https://lob-gpt.pages.dev` on two devices using the same home Wi-Fi/router. Keep Lob open on both. Devices sharing the same public internet egress should appear in the nearby list within a few seconds.
-2. Select the other device by its displayed name. The peer identity appears on both screens when paired.
-3. On the sending device, choose a small test file and send it.
-4. On the receiving device, review the sender, filename and size. Tap **Accept file** or **Decline**. No file bytes are sent before acceptance.
+1. After the update is pushed, wait for the **Build Lob Android APK** workflow to finish successfully. Install the new APK on **both Android phones** if you want native same-Wi-Fi discovery.
+2. Connect both Android phones to the same Wi-Fi network, open Lob on both, and keep the app in the foreground. The Android app advertises and discovers nearby Lob devices using Android NSD/mDNS. Accept any local-network permission prompt shown by Android.
+3. Select the other device by its displayed name. The nearby join is checked against the advertised device identity before the signalling room is joined.
+4. For the website running in a normal browser, nearby discovery is different: it groups devices that share the same public IPv4 address or IPv6 /64 prefix. A browser cannot scan Wi-Fi networks or discover arbitrary LAN devices. VPNs, guest Wi-Fi, carrier NAT and separate network segments can prevent a match.
 5. For devices on different networks, open **Use a PIN**, create a four-digit PIN on one device, and enter it on the other. There is no QR-code flow.
-6. Confirm the receiving device downloads the file. On Android app builds it is saved into `Downloads/Lob`.
-7. Test optional download links separately after R2 is bound.
-8. Test the APK download from the website after the first GitHub Actions run succeeds.
+6. On the sending device, choose a small test file and send it. On the receiving device, review the sender, filename and size, then tap **Accept file** or **Decline**. No file bytes are sent before acceptance.
+7. Confirm the sender reports success only after the receiving device verifies the file chunks and confirms the completed save. On Android app builds, received files are saved into `Downloads/Lob`.
+8. Test optional download links separately. New link uploads and downloads verify each 8 MiB chunk with SHA-256; existing legacy links remain readable until they expire.
 
 ## Troubleshooting
 
@@ -141,4 +141,6 @@ Share links become unavailable after three days. To physically remove the file o
 - **Durable Object deploy error:** confirm both Durable Object bindings and migrations in `wrangler.jsonc` are included.
 - **APK button disabled:** check that `APK_URL` is a valid HTTPS GitHub Release asset URL and that the first Android build has completed.
 - **Cannot download APK anonymously:** make the repository public or host the APK at another public HTTPS URL and put that URL in `APK_URL`.
-- **Direct connection fails on a strict network:** configure Cloudflare Realtime TURN as described below. Some NATs, VPNs, school networks and mobile carriers block direct peer-to-peer traffic. When TURN is configured, the client can use an encrypted relay route if a direct route is unavailable.
+- **Nearby devices do not appear in the browser:** browser discovery only matches the same public IPv4 address or IPv6 /64 prefix. It does not scan Wi-Fi or the local network. For native same-Wi-Fi discovery, install the updated APK on both Android devices, connect them to the same Wi-Fi, and allow local-network permission when requested.
+- **Nearby devices do not appear in the Android app:** confirm both devices run the updated APK, are on the same Wi-Fi/LAN, have Lob open, and have not denied local-network access. Some guest Wi-Fi networks isolate devices from one another.
+- **Direct connection fails on a strict network:** confirm `/api/ice` has `"turnAvailable":true`. Some NATs, VPNs, school networks and mobile carriers block direct peer-to-peer traffic. When TURN is configured, the client can use an encrypted relay route if a direct route is unavailable.

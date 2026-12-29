@@ -14,6 +14,14 @@ const internetPermission = '<uses-permission android:name="android.permission.IN
 if (!xml.includes('android.permission.INTERNET')) {
   xml = xml.replace('<application', `  ${internetPermission}\n  <application`);
 }
+const multicastPermission = '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />';
+if (!xml.includes('android.permission.CHANGE_WIFI_MULTICAST_STATE')) {
+  xml = xml.replace('<application', `  ${multicastPermission}\n  <application`);
+}
+const localNetworkPermission = '<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />';
+if (!xml.includes('android.permission.ACCESS_LOCAL_NETWORK')) {
+  xml = xml.replace('<application', `  ${localNetworkPermission}\n  <application`);
+}
 xml = xml.replace(/android:label="[^"]*"/, 'android:label="Lob"');
 if (!xml.includes('android:icon=')) xml = xml.replace('<application', '<application android:icon="@mipmap/ic_launcher"');
 else xml = xml.replace(/android:icon="[^"]*"/, 'android:icon="@mipmap/ic_launcher"');
@@ -195,7 +203,19 @@ public class LobStoragePlugin extends Plugin {
 `;
 writeFileSync(pluginPath, pluginSource);
 
-if (!activity.includes('LobStoragePlugin.class')) {
+const discoveryTemplatePath = resolve('scripts/LobDiscoveryPlugin.java.template');
+if (!existsSync(discoveryTemplatePath)) {
+  console.error('The Android local-discovery plugin template is missing.');
+  process.exit(1);
+}
+const discoveryPluginPath = resolve(pluginDir, 'LobDiscoveryPlugin.java');
+const discoveryPluginSource = readFileSync(discoveryTemplatePath, 'utf8')
+  .replaceAll('__PACKAGE_NAME__', packageName);
+writeFileSync(discoveryPluginPath, discoveryPluginSource);
+
+const missingRegistrations = ['LobStoragePlugin.class', 'LobDiscoveryPlugin.class']
+  .filter((pluginClass) => !activity.includes(pluginClass));
+if (missingRegistrations.length) {
   // Capacitor 9's generated MainActivity already overrides onCreate() to
   // enable edge-to-edge. Register our plugin immediately BEFORE super.onCreate
   // so BridgeActivity includes it when it initializes the native bridge.
@@ -208,7 +228,7 @@ if (!activity.includes('LobStoragePlugin.class')) {
     const indent = superOnCreate[1];
     activity = activity.replace(
       superOnCreate[0],
-      `${indent}registerPlugin(LobStoragePlugin.class);\n${superOnCreate[0]}`
+      `${missingRegistrations.map((pluginClass) => `${indent}registerPlugin(${pluginClass});`).join('\n')}\n${superOnCreate[0]}`
     );
   } else {
     // Older/minimal Capacitor templates may have an empty MainActivity class.
@@ -219,12 +239,14 @@ if (!activity.includes('LobStoragePlugin.class')) {
       throw new Error('Could not locate the MainActivity class extending BridgeActivity.');
     }
     const insertionPoint = classMatch.index + classMatch[0].length;
-    const method = `\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        registerPlugin(LobStoragePlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n`;
+    const method = `\n    @Override\n    protected void onCreate(Bundle savedInstanceState) {\n        ${missingRegistrations.map((pluginClass) => `registerPlugin(${pluginClass});`).join('\n        ')}\n        super.onCreate(savedInstanceState);\n    }\n`;
     activity = activity.slice(0, insertionPoint) + method + activity.slice(insertionPoint);
   }
 
-  if (!activity.includes('registerPlugin(LobStoragePlugin.class);')) {
-    throw new Error('Could not add LobStoragePlugin registration to MainActivity.java.');
+  for (const pluginClass of ['LobStoragePlugin.class', 'LobDiscoveryPlugin.class']) {
+    if (!activity.includes(`registerPlugin(${pluginClass});`)) {
+      throw new Error(`Could not add ${pluginClass} registration to MainActivity.java.`);
+    }
   }
   writeFileSync(mainActivityPath, activity);
 }

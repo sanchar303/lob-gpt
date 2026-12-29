@@ -1,0 +1,235 @@
+package __PACKAGE_NAME__;
+
+import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+@CapacitorPlugin(name = "LobDiscovery", permissions = {
+    @Permission(alias = "localNetwork", strings = { "android.permission.ACCESS_LOCAL_NETWORK" })
+})
+public class LobDiscoveryPlugin extends Plugin {
+    private static final String SERVICE_TYPE = "_lob._tcp.";
+    private NsdManager nsdManager;
+    private WifiManager.MulticastLock multicastLock;
+    private NsdManager.RegistrationListener registrationListener;
+    private NsdManager.DiscoveryListener discoveryListener;
+    private final Map<String, String> serviceDeviceIds = new ConcurrentHashMap<>();
+    private volatile boolean active = false;
+    private volatile boolean discovering = false;
+    private volatile int discoveryGeneration = 0;
+    private volatile boolean registered = false;
+
+    @Override
+    public void load() {
+        nsdManager = (NsdManager) getContext().getSystemService(Context.NSD_SERVICE);
+    }
+
+    private String cleanName(String value) {
+        if (value == null) return "My device";
+        String name = value.replaceAll("[\\p{Cntrl}]", "").replaceAll("\\s+", " ").trim();
+        if (name.isEmpty()) name = "My device";
+        return name.length() > 28 ? name.substring(0, 28) : name;
+    }
+
+    private void emitError(String message) {
+        JSObject event = new JSObject();
+        event.put("message", message == null ? "Local device discovery failed." : message);
+        notifyListeners("discoveryError", event);
+    }
+
+    private void stopInternal() {
+        active = false;
+        discoveryGeneration += 1;
+        if (nsdManager != null) {
+            if (discoveryListener != null) {
+                try { nsdManager.stopServiceDiscovery(discoveryListener); } catch (Exception ignored) { }
+            }
+            if (registered && registrationListener != null) {
+                try { nsdManager.unregisterService(registrationListener); } catch (Exception ignored) { }
+            }
+        }
+        discovering = false;
+        registered = false;
+        discoveryListener = null;
+        registrationListener = null;
+        serviceDeviceIds.clear();
+        if (multicastLock != null) {
+            try { if (multicastLock.isHeld()) multicastLock.release(); } catch (Exception ignored) { }
+            multicastLock = null;
+        }
+    }
+
+    @PluginMethod
+    public void start(PluginCall call) {
+        String deviceId = call.getString("deviceId", "");
+        String code = call.getString("code", "");
+        String name = cleanName(call.getString("deviceName", "My device"));
+        if (!deviceId.matches("(?i)[a-f0-9-]{16,64}") || !code.matches("[0-9]{4}")) {
+            call.reject("Local discovery needs a valid device ID and four-digit room code.");
+            return;
+        }
+        if (nsdManager == null) {
+            call.reject("Android local-network discovery is unavailable on this device.");
+            return;
+        }
+
+        // Android 17 enforces local-network access for apps targeting API 37+.
+        if (Build.VERSION.SDK_INT >= 37 && getContext().getApplicationInfo().targetSdkVersion >= 37 &&
+            getPermissionState("localNetwork") != PermissionState.GRANTED) {
+            requestPermissionForAlias("localNetwork", call, "localNetworkPermissionResult");
+            return;
+        }
+        startDiscovery(call, deviceId, code, name);
+    }
+
+    @PermissionCallback
+    private void localNetworkPermissionResult(PluginCall call) {
+        String deviceId = call.getString("deviceId", "");
+        String code = call.getString("code", "");
+        String name = cleanName(call.getString("deviceName", "My device"));
+        if (getPermissionState("localNetwork") != PermissionState.GRANTED) {
+            call.reject("Allow local-network access so Lob can find devices on this Wi-Fi.");
+            return;
+        }
+        startDiscovery(call, deviceId, code, name);
+    }
+
+    private void startDiscovery(PluginCall call, String deviceId, String code, String name) {
+        stopInternal();
+        active = true;
+        final int currentGeneration = discoveryGeneration;
+        try {
+            WifiManager wifiManager = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wifiManager != null) {
+                multicastLock = wifiManager.createMulticastLock("LobLocalDiscovery");
+                multicastLock.setReferenceCounted(false);
+                if (!multicastLock.isHeld()) multicastLock.acquire();
+            }
+
+            NsdServiceInfo service = new NsdServiceInfo();
+            service.setServiceName("Lob-" + deviceId.substring(0, 8));
+            service.setServiceType(SERVICE_TYPE);
+            // The room is coordinated by Lob's Worker; NSD is used only to
+            // advertise its short-lived pairing locator on the local Wi-Fi.
+            service.setPort(443);
+            service.setAttribute("deviceId", deviceId.getBytes(StandardCharsets.UTF_8));
+            service.setAttribute("code", code.getBytes(StandardCharsets.UTF_8));
+            service.setAttribute("name", name.getBytes(StandardCharsets.UTF_8));
+            service.setAttribute("ver", "1".getBytes(StandardCharsets.UTF_8));
+
+            discoveryListener = new NsdManager.DiscoveryListener() {
+                @Override public void onDiscoveryStarted(String serviceType) {
+                    discovering = true;
+                    if (!active || currentGeneration != discoveryGeneration || discoveryListener != this) {
+                        try { nsdManager.stopServiceDiscovery(this); } catch (Exception ignored) { }
+                    }
+                }
+                @Override public void onServiceFound(NsdServiceInfo serviceInfo) {
+                    if (!active || currentGeneration != discoveryGeneration || discoveryListener != this || serviceInfo == null || serviceInfo.getServiceType() == null || !serviceInfo.getServiceType().contains("_lob._tcp")) return;
+                    try {
+                        nsdManager.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+                            @Override public void onResolveFailed(NsdServiceInfo info, int errorCode) { }
+                            @Override public void onServiceResolved(NsdServiceInfo resolved) {
+                                if (!active || currentGeneration != discoveryGeneration || resolved == null) return;
+                                Map<String, byte[]> attributes = resolved.getAttributes();
+                                String foundId = readAttribute(attributes, "deviceId");
+                                String foundCode = readAttribute(attributes, "code");
+                                String foundName = cleanName(readAttribute(attributes, "name"));
+                                if (!foundId.matches("(?i)[a-f0-9-]{16,64}") || !foundCode.matches("[0-9]{4}")) return;
+                                serviceDeviceIds.put(resolved.getServiceName(), foundId);
+                                JSObject event = new JSObject();
+                                event.put("deviceId", foundId);
+                                event.put("code", foundCode);
+                                event.put("name", foundName);
+                                event.put("serviceName", resolved.getServiceName());
+                                notifyListeners("deviceFound", event);
+                            }
+                        });
+                    } catch (Exception error) {
+                        emitError(error.getMessage());
+                    }
+                }
+                @Override public void onServiceLost(NsdServiceInfo serviceInfo) {
+                    if (currentGeneration != discoveryGeneration || discoveryListener != this || serviceInfo == null) return;
+                    String foundId = serviceDeviceIds.remove(serviceInfo.getServiceName());
+                    if (foundId != null) {
+                        JSObject event = new JSObject();
+                        event.put("deviceId", foundId);
+                        notifyListeners("deviceLost", event);
+                    }
+                }
+                @Override public void onDiscoveryStopped(String serviceType) { discovering = false; }
+                @Override public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                    discovering = false;
+                    if (currentGeneration != discoveryGeneration) return;
+                    emitError("Android could not start Wi-Fi device discovery (" + errorCode + ").");
+                    try { nsdManager.stopServiceDiscovery(this); } catch (Exception ignored) { }
+                }
+                @Override public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                    emitError("Android could not stop Wi-Fi device discovery (" + errorCode + ").");
+                }
+            };
+
+            registrationListener = new NsdManager.RegistrationListener() {
+                @Override public void onServiceRegistered(NsdServiceInfo serviceInfo) {
+                    if (!active || currentGeneration != discoveryGeneration || registrationListener != this) {
+                        try { nsdManager.unregisterService(this); } catch (Exception ignored) { }
+                        return;
+                    }
+                    registered = true;
+                }
+                @Override public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                    registered = false;
+                    if (currentGeneration != discoveryGeneration || registrationListener != this) return;
+                    emitError("Android could not advertise this device on Wi-Fi (" + errorCode + ").");
+                }
+                @Override public void onServiceUnregistered(NsdServiceInfo serviceInfo) {
+                    if (currentGeneration == discoveryGeneration && registrationListener == this) registered = false;
+                }
+                @Override public void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                    if (currentGeneration == discoveryGeneration && registrationListener == this) emitError("Android could not stop its Wi-Fi advertisement (" + errorCode + ").");
+                }
+            };
+
+            nsdManager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+            nsdManager.registerService(service, NsdManager.PROTOCOL_DNS_SD, registrationListener);
+            call.resolve();
+        } catch (Exception error) {
+            stopInternal();
+            call.reject(error.getMessage() == null ? "Could not start local Wi-Fi discovery." : error.getMessage());
+        }
+    }
+
+    private String readAttribute(Map<String, byte[]> attributes, String key) {
+        if (attributes == null) return "";
+        byte[] value = attributes.get(key);
+        return value == null ? "" : new String(value, StandardCharsets.UTF_8);
+    }
+
+    @PluginMethod
+    public void stop(PluginCall call) {
+        stopInternal();
+        call.resolve();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        stopInternal();
+        super.handleOnDestroy();
+    }
+}

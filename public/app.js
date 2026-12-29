@@ -2,6 +2,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
+  const DEFAULT_DEVICE_NAME = 'My device';
   const DEVICE_STORAGE_KEY = 'lob.deviceName';
   const DEVICE_ID_KEY = 'lob.deviceId';
   const API_STORAGE_KEY = 'lob.apiBase';
@@ -32,6 +33,8 @@
     peerName: 'Other device',
     nearbyTimer: null,
     nearbyDevices: [],
+    localNearbyDevices: new Map(),
+    nativeDiscoveryStarted: false,
     nearbyStarting: false,
     nearbyRefreshing: false,
     roomTimer: null,
@@ -47,6 +50,8 @@
     selectedFiles: [],
     receiving: null,
     acceptedTransferId: null,
+    acceptedOffer: null,
+    pendingFileResult: null,
     pendingOutgoingOffer: null,
     progressPaintAt: 0,
     writeWakeLock: null,
@@ -55,13 +60,6 @@
     suppressNearbyRestart: false,
     connectionTimeout: null
   };
-
-  const ADJECTIVES = ['Lime', 'Silver', 'Quiet', 'Amber', 'Indigo', 'Swift', 'Misty', 'Coral', 'Nova', 'Arctic', 'Velvet', 'Solar'];
-  const ANIMALS = ['Fox', 'Otter', 'Falcon', 'Panda', 'Lynx', 'Dolphin', 'Hawk', 'Koala', 'Tiger', 'Raven', 'Wolf', 'Heron'];
-
-  function makeDeviceName() {
-    return `${ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)]} ${ANIMALS[Math.floor(Math.random() * ANIMALS.length)]}`;
-  }
 
   function makeDeviceId() {
     return crypto.randomUUID().replace(/-/g, '');
@@ -75,6 +73,11 @@
 
   function cleanDeviceName(value) {
     return String(value || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim().slice(0, 28);
+  }
+
+  async function sha256Hex(value) {
+    const digest = await crypto.subtle.digest('SHA-256', value);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   }
 
   function safeName(value) {
@@ -225,25 +228,32 @@
   function renderNearbyDevices(devices) {
     const holder = $('nearbyDevices');
     state.nearbyDevices = Array.isArray(devices) ? devices : [];
-    const signature = state.nearbyDevices.map((device) => `${device.deviceId}:${device.name}`).join('|');
+    const combined = new Map(state.nearbyDevices.map((device) => [device.deviceId, device]));
+    for (const [deviceId, device] of state.localNearbyDevices) {
+      combined.set(deviceId, { ...combined.get(deviceId), ...device, localCode: device.localCode });
+    }
+    const visibleDevices = [...combined.values()].filter((device) => device.deviceId !== state.deviceId);
+    const signature = visibleDevices.map((device) => `${device.deviceId}:${device.name}:${device.localCode || ''}`).join('|');
     if (signature === state.nearbySignature) {
-      $('nearbyEmpty').classList.toggle('hidden', state.nearbyDevices.length > 0);
-      $('nearbyState').textContent = state.nearbyDevices.length
-        ? `${state.nearbyDevices.length} device${state.nearbyDevices.length === 1 ? '' : 's'} found`
+      $('nearbyEmpty').classList.toggle('hidden', visibleDevices.length > 0);
+      $('nearbyState').textContent = visibleDevices.length
+        ? `${visibleDevices.length} device${visibleDevices.length === 1 ? '' : 's'} found`
         : (state.nearbyStarting ? 'Searching…' : 'Ready · scanning');
       return;
     }
     state.nearbySignature = signature;
     holder.replaceChildren();
-    $('nearbyEmpty').classList.toggle('hidden', state.nearbyDevices.length > 0);
-    $('nearbyState').textContent = state.nearbyDevices.length
-      ? `${state.nearbyDevices.length} device${state.nearbyDevices.length === 1 ? '' : 's'} found`
+    $('nearbyEmpty').classList.toggle('hidden', visibleDevices.length > 0);
+    $('nearbyState').textContent = visibleDevices.length
+      ? `${visibleDevices.length} device${visibleDevices.length === 1 ? '' : 's'} found`
       : (state.nearbyStarting ? 'Searching…' : 'Ready · scanning');
-    $('nearbyFootText').textContent = state.nearbyDevices.length
-      ? 'Select a device to pair. The other device will see your name.'
+    $('nearbyFootText').textContent = visibleDevices.some((device) => device.localCode)
+      ? 'Devices on this Wi-Fi can connect without entering a PIN.'
+      : visibleDevices.length
+        ? 'Select a device to pair. The other device will see your name.'
       : 'This device is visible while Lob stays open.';
 
-    for (const device of state.nearbyDevices) {
+    for (const device of visibleDevices) {
       const card = document.createElement('article');
       card.className = 'nearby-device';
       const avatar = document.createElement('span');
@@ -254,15 +264,71 @@
       const name = document.createElement('strong');
       name.textContent = device.name || 'Nearby device';
       const note = document.createElement('span');
-      note.textContent = 'Nearby · shared network';
+      note.textContent = device.localCode ? 'Nearby · same Wi-Fi' : 'Nearby · shared network';
       copy.append(name, note);
       const button = document.createElement('button');
       button.className = 'nearby-connect';
       button.type = 'button';
       button.textContent = 'Connect';
-      button.addEventListener('click', () => connectNearbyDevice(device.deviceId, button));
+      button.addEventListener('click', () => {
+        if (device.localCode) connectNearbyLocalDevice(device, button);
+        else connectNearbyDevice(device.deviceId, button);
+      });
       card.append(avatar, copy, button);
       holder.append(card);
+    }
+  }
+
+  function bindNativeDiscoveryListeners() {
+    if (!window.LobNative?.isNativePlatform?.() || !window.LobDiscovery?.addListener) return;
+    window.LobDiscovery.addListener('deviceFound', (device) => {
+      const deviceId = String(device?.deviceId || '');
+      const code = String(device?.code || '');
+      if (!/^[a-f0-9-]{16,64}$/i.test(deviceId) || !/^\d{4}$/.test(code) || deviceId === state.deviceId) return;
+      state.localNearbyDevices.set(deviceId, {
+        deviceId,
+        name: cleanDeviceName(device.name) || 'Nearby device',
+        localCode: code
+      });
+      renderNearbyDevices(state.nearbyDevices);
+    }).catch((error) => console.warn('Could not listen for local Lob devices:', error));
+    window.LobDiscovery.addListener('deviceLost', (device) => {
+      const deviceId = String(device?.deviceId || '');
+      if (deviceId) state.localNearbyDevices.delete(deviceId);
+      renderNearbyDevices(state.nearbyDevices);
+    }).catch((error) => console.warn('Could not listen for local device changes:', error));
+    window.LobDiscovery.addListener('discoveryError', (event) => {
+      console.warn('Android nearby discovery:', event?.message || 'Discovery encountered an error.');
+    }).catch(() => {});
+  }
+
+  async function startNativeNearbyDiscovery() {
+    if (!window.LobNative?.isNativePlatform?.() || !window.LobDiscovery?.start || !state.roomCode) return false;
+    try {
+      await window.LobDiscovery.start({
+        deviceId: state.deviceId,
+        deviceName: state.deviceName,
+        code: state.roomCode
+      });
+      state.nativeDiscoveryStarted = true;
+      return true;
+    } catch (error) {
+      state.nativeDiscoveryStarted = false;
+      console.warn('Android local-network discovery could not start:', error);
+      return false;
+    }
+  }
+
+  async function stopNativeNearbyDiscovery() {
+    if (state.nativeDiscoveryStarted && window.LobDiscovery?.stop) {
+      try { await window.LobDiscovery.stop(); }
+      catch (error) { console.warn('Android local discovery did not stop cleanly:', error); }
+    }
+    state.nativeDiscoveryStarted = false;
+    if (state.localNearbyDevices.size) {
+      state.localNearbyDevices.clear();
+      state.nearbySignature = '';
+      renderNearbyDevices(state.nearbyDevices);
     }
   }
 
@@ -281,12 +347,16 @@
       state.role = 'host';
       state.sessionMode = 'nearby';
       await connectRoomSocket();
+      const localDiscovery = await startNativeNearbyDiscovery();
       setConnectionStatus('Discoverable', 'online');
-      setActivity('This device is visible to Lob devices sharing the same public network connection.');
+      setActivity(localDiscovery
+        ? 'Discoverable on this Wi-Fi and across the same public network.'
+        : 'Discoverable to Lob devices sharing the same public network connection.');
       await pulseNearby();
       clearInterval(state.nearbyTimer);
       state.nearbyTimer = setInterval(pulseNearby, PRESENCE_INTERVAL_MS);
     } catch (error) {
+      await stopNativeNearbyDiscovery();
       setConnectionStatus('Discovery unavailable');
       $('nearbyState').textContent = 'Retrying…';
       setActivity(`Nearby discovery could not start: ${error.message}`);
@@ -339,6 +409,7 @@
 
   async function stopNearbyDiscovery() {
     stopNearbyTimers();
+    await stopNativeNearbyDiscovery();
     if (state.sessionMode === 'nearby' && state.role === 'host') {
       await unregisterNearby();
       closeRoomSocket();
@@ -531,6 +602,36 @@
       await connectRoomSocket();
       setConnectionStatus('Pairing…', 'online');
       setActivity(`Requesting a direct pairing with ${state.peerName}…`);
+    } catch (error) {
+      showToast(error.message, 5000);
+      cleanupSession(false);
+      setTimeout(startNearbyDiscovery, 500);
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Connect';
+    }
+  }
+
+  async function connectNearbyLocalDevice(device, button) {
+    if (!device?.localCode || state.peerConnection) return;
+    button.disabled = true;
+    button.textContent = 'Connecting…';
+    try {
+      const localCode = device.localCode;
+      await stopNearbyDiscovery();
+      cleanupPeerConnection();
+      const result = await api('/api/nearby/join-local', {
+        method: 'POST',
+        body: JSON.stringify({ code: localCode, targetId: device.deviceId, deviceName: state.deviceName })
+      });
+      state.roomCode = result.code;
+      state.roomToken = result.token;
+      state.role = 'guest';
+      state.sessionMode = 'nearby';
+      state.peerName = device.name || 'Nearby device';
+      await connectRoomSocket();
+      setConnectionStatus('Pairing…', 'online');
+      setActivity(`Requesting a local Wi-Fi pairing with ${state.peerName}…`);
     } catch (error) {
       showToast(error.message, 5000);
       cleanupSession(false);
@@ -768,14 +869,25 @@
       }
 
       if (message.type === 'file-offer') {
-        if (state.incomingOffer) {
-          try { state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId: message.transferId, accepted: false, reason: 'Receiver is reviewing another file.' })); } catch { /* channel closed */ }
+        const offerSize = Number(message.size);
+        const transferId = String(message.transferId || '');
+        const maximumReceive = isMobileDevice() ? MAX_DIRECT_MOBILE : MAX_DIRECT_DESKTOP;
+        if (!/^[a-f0-9-]{16,64}$/i.test(transferId) || !Number.isSafeInteger(offerSize) || offerSize < 0) {
+          try { state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId, accepted: false, reason: 'The file offer was invalid.' })); } catch { /* channel closed */ }
+          return;
+        }
+        if (offerSize > maximumReceive) {
+          try { state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId, accepted: false, reason: `This device can receive up to ${formatBytes(maximumReceive)} directly.` })); } catch { /* channel closed */ }
+          return;
+        }
+        if (state.incomingOffer || state.receiving) {
+          try { state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId, accepted: false, reason: 'Receiver is reviewing another file.' })); } catch { /* channel closed */ }
           return;
         }
         state.incomingOffer = {
-          transferId: String(message.transferId || ''),
+          transferId,
           name: safeName(message.name),
-          size: Number(message.size) || 0,
+          size: offerSize,
           mime: message.mime || 'application/octet-stream'
         };
         $('offerSender').textContent = state.peerName;
@@ -794,16 +906,37 @@
         return;
       }
 
+      if (message.type === 'file-result') {
+        const pending = state.pendingFileResult;
+        if (pending && pending.transferId === message.transferId) {
+          pending.finish({ ok: Boolean(message.ok), reason: String(message.reason || '') });
+        }
+        return;
+      }
+
       if (message.type === 'file-start') {
-        if (!state.acceptedTransferId || message.transferId !== state.acceptedTransferId) return;
+        const accepted = state.acceptedOffer;
+        if (!state.acceptedTransferId || !accepted || message.transferId !== state.acceptedTransferId || message.transferId !== accepted.transferId) return;
+        const expectedSize = Number(message.size);
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize !== accepted.size || safeName(message.name) !== accepted.name) {
+          state.acceptedTransferId = null;
+          state.acceptedOffer = null;
+          showToast('The sender changed the file details after approval. Nothing was saved.', 5000);
+          return;
+        }
+        state.acceptedOffer = null;
         const native = (window.LobNative || window.FlickNative)?.isNativePlatform?.() ? (window.LobStorage || window.FlickStorage) : null;
         const fileState = {
           transferId: message.transferId,
           name: safeName(message.name),
-          size: Number(message.size) || 0,
+          size: expectedSize,
           mime: message.mime || 'application/octet-stream',
           chunks: native ? null : [],
           received: 0,
+          bytesScheduled: 0,
+          nextChunkIndex: 0,
+          pendingChunk: null,
+          error: null,
           startedAt: performance.now(),
           nativeStorage: native,
           nativeId: null,
@@ -816,17 +949,35 @@
         if (native) {
           fileState.writePromise = native.begin({ name: fileState.name, mimeType: fileState.mime }).then((result) => {
             fileState.nativeId = result.id;
-          });
+          }).catch((error) => { fileState.error = `Could not prepare the download: ${error.message}`; });
         }
         paintProgress(0, `Receiving ${fileState.name}`, 'Starting the accepted download…', `0 / ${formatBytes(fileState.size)}`);
         setActivity(`Receiving ${fileState.name} from ${state.peerName}…`);
         return;
       }
 
+      if (message.type === 'file-chunk') {
+        const file = state.receiving;
+        if (!file || message.transferId !== file.transferId) return;
+        const index = Number(message.index);
+        const size = Number(message.size);
+        const remaining = file.size - file.bytesScheduled;
+        const expectedSize = Math.min(CHUNK_BYTES, remaining);
+        if (file.pendingChunk || index !== file.nextChunkIndex || !Number.isSafeInteger(size) || size < 1 || size !== expectedSize || !/^[a-f0-9]{64}$/i.test(String(message.sha256 || ''))) {
+          file.error = 'The file transfer metadata failed validation. The incomplete file was not saved.';
+          file.pendingChunk = null;
+          return;
+        }
+        file.pendingChunk = { index, size, sha256: String(message.sha256).toLowerCase() };
+        file.bytesScheduled += size;
+        file.nextChunkIndex += 1;
+        return;
+      }
+
       if (message.type === 'file-end' && state.receiving && message.transferId === state.receiving.transferId) {
         const file = state.receiving;
         state.receiving = null;
-        finishReceivedFile(file);
+        finishReceivedFile(file, message);
         return;
       }
 
@@ -846,22 +997,35 @@
     if (state.receiving && (event.data instanceof ArrayBuffer || event.data instanceof Blob)) {
       const file = state.receiving;
       const part = event.data;
-      const partSize = part.byteLength ?? part.size ?? 0;
-      if (file.nativeStorage) {
-        const append = part instanceof Blob ? part.arrayBuffer() : Promise.resolve(part);
-        file.writePromise = file.writePromise.then(async () => {
-          const buffer = await append;
+      const chunkInfo = file.pendingChunk;
+      file.pendingChunk = null;
+      if (!chunkInfo) {
+        file.error = 'A file data part arrived without its integrity metadata. The file was not saved.';
+        return;
+      }
+      file.writePromise = file.writePromise.then(async () => {
+        if (file.error) return;
+        const buffer = part instanceof Blob ? await part.arrayBuffer() : part;
+        if (!(buffer instanceof ArrayBuffer) || buffer.byteLength !== chunkInfo.size) {
+          throw new Error(`File part ${chunkInfo.index + 1} has an unexpected byte count.`);
+        }
+        const actualHash = await sha256Hex(buffer);
+        if (actualHash !== chunkInfo.sha256) throw new Error(`File part ${chunkInfo.index + 1} failed its SHA-256 integrity check.`);
+
+        if (file.nativeStorage) {
           file.nativeChunks.push(new Uint8Array(buffer));
           file.nativeQueuedBytes += buffer.byteLength;
           if (file.nativeQueuedBytes >= NATIVE_WRITE_BATCH) await flushNativeChunks(file);
-        });
-      } else {
-        file.chunks.push(part);
-      }
-      file.received += partSize;
-      const pct = file.size ? file.received / file.size * 100 : 100;
-      const elapsed = Math.max(.25, (performance.now() - file.startedAt) / 1000);
-      paintProgress(pct, `Receiving ${file.name}`, file.nativeStorage ? 'Saving to Downloads/Lob…' : 'Receiving directly from the other device…', `${formatBytes(file.received)} / ${formatBytes(file.size)}`, `${formatBytes(file.received / elapsed)}/s`);
+        } else {
+          file.chunks.push(buffer);
+        }
+        file.received += buffer.byteLength;
+        const pct = file.size ? file.received / file.size * 100 : 100;
+        const elapsed = Math.max(.25, (performance.now() - file.startedAt) / 1000);
+        paintProgress(pct, `Receiving ${file.name}`, file.nativeStorage ? 'Verifying and saving to Downloads/Lob…' : 'Verifying file parts…', `${formatBytes(file.received)} / ${formatBytes(file.size)}`, `${formatBytes(file.received / elapsed)}/s`);
+      }).catch((error) => {
+        file.error = file.error || error.message || 'The received file failed its integrity check.';
+      });
     }
   }
 
@@ -887,24 +1051,52 @@
     await file.nativeStorage.append({ id: file.nativeId, base64: payload });
   }
 
-  async function finishReceivedFile(file) {
-    if (file.nativeStorage) {
-      try {
-        await file.writePromise;
+  function sendFileResult(transferId, ok, reason = '') {
+    try {
+      if (state.dataChannel?.readyState === 'open') {
+        state.dataChannel.send(JSON.stringify({ type: 'file-result', transferId, ok, reason: String(reason).slice(0, 240) }));
+      }
+    } catch (error) {
+      console.warn('Could not report the file verification result:', error);
+    }
+  }
+
+  function waitForFileResult(transferId, timeoutMs = 180000) {
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        if (state.pendingFileResult?.transferId !== transferId) return;
+        clearTimeout(timer);
+        state.pendingFileResult = null;
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish({ ok: false, reason: 'The receiver did not confirm the file before the verification timeout.' }), timeoutMs);
+      state.pendingFileResult = { transferId, finish };
+    });
+  }
+
+  async function finishReceivedFile(file, endMessage = {}) {
+    try {
+      await file.writePromise;
+      const expectedChunks = Math.ceil(file.size / CHUNK_BYTES);
+      if (file.pendingChunk) throw new Error('The last file part was incomplete. The file was not saved.');
+      if (file.error) throw new Error(file.error);
+      if (file.received !== file.size || file.nextChunkIndex !== expectedChunks || Number(endMessage.bytes) !== file.size || Number(endMessage.chunks) !== expectedChunks) {
+        throw new Error(`File integrity check failed. Expected ${formatBytes(file.size)} but received ${formatBytes(file.received)}. Nothing was saved.`);
+      }
+
+      if (file.nativeStorage) {
+        if (!file.nativeId) throw new Error('Android could not prepare the destination file.');
         if (file.nativeChunks.length) await flushNativeChunks(file);
         const saved = await file.nativeStorage.finish({ id: file.nativeId });
-        paintProgress(100, 'File received', saved.location || 'Saved in Downloads/Lob', formatBytes(file.received), 'Complete');
+        paintProgress(100, 'File received', saved.location || 'Saved in Downloads/Lob', formatBytes(file.received), 'Verified');
         showToast(`Saved ${file.name} to Downloads/Lob.`);
-        setActivity(`Received ${file.name} and saved it to your phone.`);
-      } catch (error) {
-        try { if (file.nativeId) await file.nativeStorage.cancel({ id: file.nativeId }); } catch { /* ignore */ }
-        showToast(`Could not save ${file.name}: ${error.message}`, 6000);
+        setActivity(`Received and verified ${file.name}.`);
+        sendFileResult(file.transferId, true);
+        return;
       }
-      return;
-    }
 
-    try {
       const blob = new Blob(file.chunks, { type: file.mime });
+      if (blob.size !== file.size) throw new Error('The assembled download does not match the original file size. Nothing was saved.');
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -914,11 +1106,16 @@
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
-      paintProgress(100, 'File received', 'Saved to your downloads', formatBytes(blob.size), 'Complete');
+      paintProgress(100, 'File received', 'SHA-256 verified · saved to downloads', formatBytes(blob.size), 'Verified');
       showToast(`Received ${file.name}.`);
-      setActivity(`Received ${file.name}. Check your Downloads folder.`);
+      setActivity(`Received and verified ${file.name}. Check your Downloads folder.`);
+      sendFileResult(file.transferId, true);
     } catch (error) {
-      showToast(`Received ${file.name}, but could not save it: ${error.message}`, 6000);
+      try { if (file.nativeId) await file.nativeStorage?.cancel({ id: file.nativeId }); } catch { /* ignore */ }
+      paintProgress(0, 'File not saved', error.message, `${formatBytes(file.received)} / ${formatBytes(file.size)}`, 'Integrity check failed');
+      showToast(`${file.name} was not saved: ${error.message}`, 7000);
+      setActivity(`The download of ${file.name} failed its integrity check. Ask the sender to retry.`);
+      sendFileResult(file.transferId, false, error.message);
     }
   }
 
@@ -928,6 +1125,7 @@
     try {
       state.dataChannel.send(JSON.stringify({ type: 'file-decision', transferId: offer.transferId, accepted: true }));
       state.acceptedTransferId = offer.transferId;
+      state.acceptedOffer = { ...offer };
       setActivity(`Accepted ${offer.name}. The download is starting.`);
     } catch (error) {
       showToast(`Could not accept this file: ${error.message}`);
@@ -1074,18 +1272,25 @@
         const channel = state.dataChannel;
         channel.send(JSON.stringify({ type: 'file-start', transferId, name: file.name, size: file.size, mime: file.type || 'application/octet-stream' }));
         let offset = 0;
+        let chunkIndex = 0;
         while (offset < file.size) {
           await waitForBuffer(channel);
           const end = Math.min(offset + CHUNK_BYTES, file.size);
           const chunk = await file.slice(offset, end).arrayBuffer();
+          const chunkHash = await sha256Hex(chunk);
+          channel.send(JSON.stringify({ type: 'file-chunk', transferId, index: chunkIndex, size: chunk.byteLength, sha256: chunkHash }));
           channel.send(chunk);
           offset = end;
+          chunkIndex += 1;
           sentBytes += chunk.byteLength;
           const pct = totalBytes ? sentBytes / totalBytes * 100 : 100;
           const elapsed = Math.max(.25, (performance.now() - startedAt) / 1000);
           paintProgress(pct, `Sending ${file.name}`, `File ${fileIndex + 1} of ${files.length}`, `${formatBytes(sentBytes)} / ${formatBytes(totalBytes)}`, `${formatBytes(sentBytes / elapsed)}/s`);
         }
-        channel.send(JSON.stringify({ type: 'file-end', transferId }));
+        const verification = waitForFileResult(transferId);
+        channel.send(JSON.stringify({ type: 'file-end', transferId, bytes: offset, chunks: chunkIndex }));
+        const result = await verification;
+        if (!result.ok) throw new Error(result.reason || `The receiver could not verify ${file.name}.`);
         sentFiles += 1;
       }
       state.dataChannel.send(JSON.stringify({ type: 'transfer-complete', sentFiles, declinedFiles }));
@@ -1125,6 +1330,9 @@
     state.remoteMaxReceive = 0;
     state.receiving = null;
     state.acceptedTransferId = null;
+    state.acceptedOffer = null;
+    if (state.pendingFileResult) state.pendingFileResult.finish({ ok: false, reason: 'The connection ended before verification.' });
+    state.pendingFileResult = null;
     state.incomingOffer = null;
     if (state.pendingOutgoingOffer) state.pendingOutgoingOffer.finish(false, 'The connection ended.');
     state.pendingOutgoingOffer = null;
@@ -1138,6 +1346,7 @@
 
   async function cleanupSession(restartNearby = true) {
     stopNearbyTimers();
+    await stopNativeNearbyDiscovery();
     clearInterval(state.roomTimer);
     cleanupPeerConnection();
     await unregisterNearby();
@@ -1168,16 +1377,23 @@
     $('linkProgressPercent').textContent = '0%';
     $('linkProgressBar').style.width = '0%';
     const startedAt = performance.now();
+    let activeUpload = null;
     setActivity(`Uploading ${file.name} for a temporary link. This is the only flow that stores your file.`);
     try {
       const init = await api('/api/share/init', { method: 'POST', body: JSON.stringify({ name: file.name, size: file.size, type: file.type || 'application/octet-stream' }) });
+      activeUpload = init;
       const chunkSize = Number(init.chunkSize) || LINK_CHUNK_BYTES;
       const totalChunks = Math.ceil(file.size / chunkSize);
       for (let index = 0; index < totalChunks; index += 1) {
         const start = index * chunkSize;
         const end = Math.min(start + chunkSize, file.size);
+        const chunk = await file.slice(start, end).arrayBuffer();
+        const checksum = await sha256Hex(chunk);
         const response = await fetch(`${state.apiBase}/api/share/chunk?id=${encodeURIComponent(init.id)}&token=${encodeURIComponent(init.token)}&index=${index}`, {
-          method: 'PUT', body: file.slice(start, end), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store'
+          method: 'PUT',
+          body: chunk,
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Chunk-SHA256': checksum },
+          cache: 'no-store'
         });
         if (!response.ok) {
           let error = {};
@@ -1193,6 +1409,7 @@
         $('linkProgressSize').textContent = `${formatBytes(end)} / ${formatBytes(file.size)}`;
       }
       const complete = await api('/api/share/complete', { method: 'POST', body: JSON.stringify({ id: init.id, token: init.token }) });
+      activeUpload = null;
       $('linkProgressTitle').textContent = 'Upload complete';
       $('linkProgressPercent').textContent = '100%';
       $('linkProgressBar').style.width = '100%';
@@ -1201,6 +1418,12 @@
       setActivity(`Download link created for ${file.name}. It expires in three days.`);
       showToast('Download link created. It expires in three days.');
     } catch (error) {
+      if (activeUpload) {
+        await api('/api/share/cancel', {
+          method: 'POST',
+          body: JSON.stringify({ id: activeUpload.id, token: activeUpload.token })
+        }).catch((cleanupError) => console.warn('Could not cancel the incomplete link upload:', cleanupError));
+      }
       $('linkProgressTitle').textContent = 'Upload failed';
       showToast(error.message, 5000);
     } finally {
@@ -1317,6 +1540,7 @@
     connectionInfo?.addEventListener?.('change', updateNetworkInfo);
     window.addEventListener('pagehide', () => {
       stopNearbyTimers();
+      if (state.nativeDiscoveryStarted) Promise.resolve(window.LobDiscovery?.stop?.()).catch(() => {});
       if (state.deviceId && state.apiBase) {
         const payload = new Blob([JSON.stringify({ deviceId: state.deviceId })], { type: 'application/json' });
         navigator.sendBeacon?.(`${state.apiBase}/api/nearby/leave`, payload);
@@ -1326,7 +1550,11 @@
 
   function init() {
     state.apiBase = getApiBase();
-    state.deviceName = cleanDeviceName(localStorage.getItem(DEVICE_STORAGE_KEY) || localStorage.getItem('flick.deviceName') || makeDeviceName()) || makeDeviceName();
+    const savedDeviceName = localStorage.getItem(DEVICE_STORAGE_KEY) || localStorage.getItem('flick.deviceName') || '';
+    const legacyGeneratedName = /^(?:Lime|Silver|Quiet|Amber|Indigo|Swift|Misty|Coral|Nova|Arctic|Velvet|Solar) (?:Fox|Otter|Falcon|Panda|Lynx|Dolphin|Hawk|Koala|Tiger|Raven|Wolf|Heron)$/i.test(savedDeviceName);
+    state.deviceName = !legacyGeneratedName && cleanDeviceName(savedDeviceName).length >= 2
+      ? cleanDeviceName(savedDeviceName)
+      : DEFAULT_DEVICE_NAME;
     state.deviceId = localStorage.getItem(DEVICE_ID_KEY) || makeDeviceId();
     localStorage.setItem(DEVICE_STORAGE_KEY, state.deviceName);
     localStorage.setItem(DEVICE_ID_KEY, state.deviceId);
@@ -1334,6 +1562,7 @@
     updateIdentity();
     updateNetworkInfo();
     initializeAndroidDownload();
+    bindNativeDiscoveryListeners();
     bindEvents();
     checkServerHealth();
     state.healthTimer = setInterval(checkServerHealth, HEALTH_INTERVAL_MS);

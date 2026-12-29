@@ -1,6 +1,7 @@
 import { Room } from './room.js';
 import { UploadGuard } from './guard.js';
 import { ShareStore } from './share-store.js';
+import { normalizeNearbyNetworkAddress } from './network-key.mjs';
 
 export { Room, UploadGuard, ShareStore };
 
@@ -13,7 +14,7 @@ function corsHeaders() {
   return {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET,POST,PUT,OPTIONS',
-    'access-control-allow-headers': 'Content-Type, Authorization',
+    'access-control-allow-headers': 'Content-Type, Authorization, X-Chunk-SHA256',
     'access-control-max-age': '86400'
   };
 }
@@ -59,6 +60,13 @@ async function sha256(value) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+async function sha256Bytes(value) {
+  const digest = await crypto.subtle.digest('SHA-256', value);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+
+
 function safeFileName(value) {
   return String(value || 'download').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 220) || 'download';
 }
@@ -80,14 +88,21 @@ async function networkGuard(request, env) {
   return env.UPLOAD_GUARDS.get(id);
 }
 
-async function createRoomRecord(env, deviceName, mode) {
+async function nearbyNetworkGuard(request, env) {
+  const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const networkKey = normalizeNearbyNetworkAddress(clientIp);
+  const id = env.UPLOAD_GUARDS.idFromName(await sha256(networkKey));
+  return env.UPLOAD_GUARDS.get(id);
+}
+
+async function createRoomRecord(env, deviceName, mode, hostDeviceId = null) {
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const code = randomCode();
     const token = randomToken();
     const result = await roomStub(env, code).fetch('https://room.internal/create', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code, hostToken: token, deviceName, mode })
+      body: JSON.stringify({ code, hostToken: token, deviceName, mode, hostDeviceId })
     });
     if (result.status === 409) continue;
     if (!result.ok) return null;
@@ -110,9 +125,9 @@ function validDeviceId(value) {
 async function nearbyHost(request, env) {
   const body = await request.json().catch(() => ({}));
   if (!validDeviceId(body.deviceId)) return json({ error: 'Invalid device identity.' }, 400);
-  const created = await createRoomRecord(env, String(body.deviceName || 'Device').slice(0, 40), 'nearby');
+  const created = await createRoomRecord(env, String(body.deviceName || 'My device').slice(0, 40), 'nearby', body.deviceId);
   if (!created) return json({ error: 'Could not start nearby discovery. Please retry.' }, 503);
-  const guard = await networkGuard(request, env);
+  const guard = await nearbyNetworkGuard(request, env);
   const registered = await guard.fetch('https://guard.internal/nearby/register', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -140,7 +155,7 @@ async function nearbyPulse(request, env) {
     body: JSON.stringify({ token: body.token })
   });
   if (!extended.ok) return json({ error: 'Nearby session expired. Restarting discovery is required.' }, 410);
-  const guard = await networkGuard(request, env);
+  const guard = await nearbyNetworkGuard(request, env);
   const registered = await guard.fetch('https://guard.internal/nearby/register', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -164,7 +179,7 @@ async function nearbyPulse(request, env) {
 async function nearbyLeave(request, env) {
   const body = await request.json().catch(() => ({}));
   if (!validDeviceId(body.deviceId)) return json({ ok: true });
-  const guard = await networkGuard(request, env);
+  const guard = await nearbyNetworkGuard(request, env);
   // The response is normalized by withCors() at the outer Worker boundary.
   return guard.fetch('https://guard.internal/nearby/leave', {
     method: 'POST',
@@ -176,7 +191,7 @@ async function nearbyLeave(request, env) {
 async function nearbyConnect(request, env) {
   const body = await request.json().catch(() => ({}));
   if (!validDeviceId(body.targetId)) return json({ error: 'Select a valid nearby device.' }, 400);
-  const guard = await networkGuard(request, env);
+  const guard = await nearbyNetworkGuard(request, env);
   const resolved = await guard.fetch('https://guard.internal/nearby/resolve', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -188,11 +203,36 @@ async function nearbyConnect(request, env) {
   const joined = await roomStub(env, target.device.code).fetch('https://room.internal/join', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ guestToken, deviceName: String(body.deviceName || 'Device').slice(0, 40), source: 'nearby' })
+    body: JSON.stringify({ guestToken, deviceName: String(body.deviceName || 'My device').slice(0, 40), source: 'nearby', targetDeviceId: target.device.deviceId })
   });
   const result = await joined.json().catch(() => ({}));
   if (!joined.ok) return json({ error: result.error || 'Could not connect to that device.' }, joined.status);
   return json({ code: target.device.code, token: guestToken, peerName: target.device.deviceName, mode: 'nearby' });
+}
+
+async function nearbyConnectLocal(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const code = String(body.code || '').replace(/\D/g, '');
+  if (!/^\d{4}$/.test(code) || !validDeviceId(body.targetId)) return json({ error: 'The nearby device advertised an invalid session.' }, 400);
+
+  // mDNS reveals only a short-lived room locator, never the host token.
+  // Apply the normal per-network PIN attempt limit before resolving it.
+  const guard = await networkGuard(request, env);
+  const rate = await guard.fetch('https://guard.internal/join-attempt', { method: 'POST' });
+  if (!rate.ok) {
+    const denied = await rate.json().catch(() => ({}));
+    return json({ error: denied.error || 'Too many pairing attempts. Wait briefly and retry.' }, rate.status);
+  }
+
+  const guestToken = randomToken();
+  const joined = await roomStub(env, code).fetch('https://room.internal/join', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ guestToken, deviceName: String(body.deviceName || 'My device').slice(0, 40), source: 'nearby', targetDeviceId: body.targetId })
+  });
+  const result = await joined.json().catch(() => ({}));
+  if (!joined.ok) return json({ error: result.error || 'That nearby device is no longer available.' }, joined.status);
+  return json({ code, token: guestToken, mode: 'nearby' });
 }
 
 async function getIceConfiguration(request, env) {
@@ -395,9 +435,21 @@ async function shareChunk(request, env, url) {
     offset += piece.byteLength;
   }
 
+  const suppliedHash = request.headers.get('X-Chunk-SHA256') || '';
+  if (!/^[a-f0-9]{64}$/i.test(suppliedHash)) {
+    await abortUpload(env, id, token);
+    return json({ error: 'The upload part did not include a valid SHA-256 checksum. The incomplete upload was removed.' }, 400);
+  }
+  const actualHash = await sha256Bytes(bytes);
+  if (actualHash !== suppliedHash.toLowerCase()) {
+    await abortUpload(env, id, token);
+    return json({ error: 'The upload part failed its integrity check. The incomplete upload was removed.' }, 400);
+  }
+
   try {
     await env.SHARES.put(`shares/${id}/chunks/${index}`, bytes, {
-      httpMetadata: { contentType: 'application/octet-stream' }
+      httpMetadata: { contentType: 'application/octet-stream' },
+      customMetadata: { sha256: actualHash, size: String(received), index: String(index) }
     });
   } catch (error) {
     await abortUpload(env, id, token);
@@ -424,7 +476,7 @@ async function shareComplete(request, env) {
       const expectedSize = chunkIndex === session.chunkCount - 1
         ? session.size - chunkIndex * session.chunkSize
         : session.chunkSize;
-      return part.size !== expectedSize;
+      return part.size !== expectedSize || !/^[a-f0-9]{64}$/i.test(part.customMetadata?.sha256 || '');
     });
     if (missing !== -1) {
       await abortUpload(env, id, token);
@@ -439,6 +491,7 @@ async function shareComplete(request, env) {
     type: session.type,
     chunkSize: session.chunkSize,
     chunkCount: session.chunkCount,
+    integrity: 'sha256-chunks-v1',
     createdAt: Date.now(),
     expiresAt: Date.now() + SHARE_TTL_MS
   };
@@ -498,34 +551,35 @@ async function downloadShare(id, env) {
   }
 
   let partIndex = 0;
-  let activeReader = null;
   const stream = new ReadableStream({
     async pull(controller) {
       try {
-        while (true) {
-          if (activeReader) {
-            const { done, value } = await activeReader.read();
-            if (!done) {
-              controller.enqueue(value);
-              return;
-            }
-            activeReader = null;
-            partIndex += 1;
-          }
-          if (partIndex >= manifest.chunkCount) {
-            controller.close();
-            return;
-          }
-          const part = await env.SHARES.get(`shares/${id}/chunks/${partIndex}`);
-          if (!part) throw new Error('A file segment is missing.');
-          activeReader = part.body.getReader();
+        if (partIndex >= manifest.chunkCount) {
+          controller.close();
+          return;
         }
+        const index = partIndex;
+        const part = await env.SHARES.get(`shares/${id}/chunks/${index}`);
+        const expectedSize = index === manifest.chunkCount - 1
+          ? manifest.size - index * manifest.chunkSize
+          : manifest.chunkSize;
+        if (!part || part.size !== expectedSize) throw new Error(`File segment ${index + 1} is missing or has an invalid size.`);
+
+        // Read and validate one bounded R2 part (8 MiB) at a time. Older
+        // links remain readable; new links require their saved SHA-256 hash.
+        const bytes = new Uint8Array(await part.arrayBuffer());
+        if (bytes.byteLength !== expectedSize) throw new Error(`File segment ${index + 1} failed its size check.`);
+        if (manifest.integrity === 'sha256-chunks-v1') {
+          const expectedHash = part.customMetadata?.sha256 || '';
+          if (!/^[a-f0-9]{64}$/i.test(expectedHash) || await sha256Bytes(bytes) !== expectedHash.toLowerCase()) {
+            throw new Error(`File segment ${index + 1} failed its SHA-256 check.`);
+          }
+        }
+        partIndex += 1;
+        controller.enqueue(bytes);
       } catch (error) {
         controller.error(error);
       }
-    },
-    async cancel() {
-      try { await activeReader?.cancel(); } catch { /* stream already closed */ }
     }
   });
 
@@ -552,6 +606,7 @@ async function routeApi(request, env, url) {
   if (url.pathname === '/api/nearby/pulse' && request.method === 'POST') return nearbyPulse(request, env);
   if (url.pathname === '/api/nearby/leave' && request.method === 'POST') return nearbyLeave(request, env);
   if (url.pathname === '/api/nearby/connect' && request.method === 'POST') return nearbyConnect(request, env);
+  if (url.pathname === '/api/nearby/join-local' && request.method === 'POST') return nearbyConnectLocal(request, env);
   if (url.pathname === '/api/room/join' && request.method === 'POST') return joinRoom(request, env);
   if (url.pathname === '/api/room/ws' && request.headers.get('Upgrade')?.toLowerCase() === 'websocket') return roomSocket(request, env, url);
   if (url.pathname === '/api/share/init' && request.method === 'POST') return shareInit(request, env);

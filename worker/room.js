@@ -44,6 +44,7 @@ export class Room extends DurableObject {
       guestToken: null,
       approved: false,
       mode,
+      hostDeviceId: typeof body.hostDeviceId === 'string' && /^[a-f0-9-]{16,64}$/i.test(body.hostDeviceId) ? body.hostDeviceId : null,
       hostName: cleanName(body.deviceName),
       guestName: null,
       createdAt: Date.now(),
@@ -58,6 +59,9 @@ export class Room extends DurableObject {
     const body = await request.json().catch(() => ({}));
     const room = await this.ctx.storage.get('room');
     if (!room || room.expiresAt <= Date.now()) return json({ error: 'This PIN has expired or does not exist.' }, 404);
+    if (body.source === 'nearby' && (room.mode !== 'nearby' || !room.hostDeviceId || room.hostDeviceId !== body.targetDeviceId)) {
+      return json({ error: 'That nearby device is no longer advertising this session. Refresh nearby devices.' }, 404);
+    }
     if (room.guestToken) return json({ error: 'This device is already pairing. Ask it to try again shortly.' }, 409);
     if (typeof body.guestToken !== 'string' || body.guestToken.length < 32) return json({ error: 'Invalid join request.' }, 400);
     room.guestToken = body.guestToken;

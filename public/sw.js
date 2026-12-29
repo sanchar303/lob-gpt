@@ -1,4 +1,4 @@
-const CACHE_NAME = 'lob-shell-v2';
+const CACHE_NAME = 'lob-shell-v3';
 const APP_SHELL = ['/', '/styles.css', '/app.js', '/config.js', '/favicon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
