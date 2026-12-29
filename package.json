@@ -22,7 +22,8 @@
   },
   "devDependencies": {
     "@capacitor/cli": "^9.2.1",
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.0.0",
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": ">=24"

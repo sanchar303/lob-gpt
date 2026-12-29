@@ -84,6 +84,10 @@ window.LOB_CONFIG = {
 
 Use the exact Worker hostname Cloudflare assigned. The APK URL is already configured for `sanchar303/lob-gpt`. The Pages project name is separate from the GitHub repository name: choose `lob-gpt` as the Pages project name if you want `https://lob-gpt.pages.dev`. Commit the actual Worker URL in `public/config.js`; Cloudflare will redeploy the website and Worker from the same repository.
 
+## Android build dependency
+
+The project includes TypeScript as a development dependency because Capacitor reads `capacitor.config.ts`. After pulling this update, run `npm install` before `npx cap add android` or `npm run android:setup`.
+
 ## 6. Automatic Android APK
 
 The workflow is at `.github/workflows/android-apk.yml`.

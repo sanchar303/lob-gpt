@@ -6,6 +6,7 @@ Lob is one GitHub project for a fast, direct file-sharing website and its Androi
 - **Backend:** Cloudflare Worker + Durable Objects (`lob-api`)
 - **Optional share links:** Cloudflare R2 (`lob-share-files`)
 - **Android:** Capacitor app, built automatically by GitHub Actions
+- **Android build tooling:** TypeScript is included because Capacitor loads `capacitor.config.ts`.
 
 ## What it does
 
